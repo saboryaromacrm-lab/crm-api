@@ -48,6 +48,7 @@ import {
 } from '../db/schema';
 import { nombreMes } from './facturas-mes.module';
 import { FormaPagoDto, PagosModule, PagosProveedorService, exigirFechaPago } from '../pagos/pagos.module';
+import { juntarDestinos, type DestinoPago } from '../pagos/destinos';
 import { nombreCuentaSql } from '../pagos/cuentas-propias';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
@@ -1488,6 +1489,8 @@ export class FinanzasProveedorService {
      * se ve en Proveedores › Cuentas disponibles. No se anula desde acá: cada
      * transferencia muere con su venta.
      */
+    /* A qué papel fue cada pago (30/11/2026): se dice en su renglón. */
+    const destinos = await this.pagos.destinosDe(pgs.map((p) => p.id));
     const cuentaDe = new Map(deCuentaDisp.map((x) => [x.pagoId, x]));
     const porCuenta = new Map<number, any>();
     for (const p of pgs) {
@@ -1496,7 +1499,9 @@ export class FinanzasProveedorService {
       const g = porCuenta.get(cd.cuentaId) ?? {
         kind: 'pago', id: p.id, agrupado: true, medio: 'transferencia', formas: [], debe: 0, haber: 0, aplicado: 0,
         esFlete: false, cuenta: cd, transferencias: 0, desde: p.fecha, fecha: p.fecha, asentado: null,
+        destinos: [] as DestinoPago[][],
       };
+      g.destinos.push(destinos.get(p.id) ?? []);
       /* El grupo se asentó con su última transferencia. */
       if (p.creadoEn && (!g.asentado || p.creadoEn > g.asentado)) g.asentado = p.creadoEn;
       g.id = Math.min(g.id, p.id);
@@ -1509,7 +1514,7 @@ export class FinanzasProveedorService {
     }
     const dia = (f: Date) => f.toLocaleDateString('es-AR', { timeZone: ZONA_AR, day: '2-digit', month: '2-digit' });
     for (const g of porCuenta.values()) {
-      const { cuenta: c, transferencias: n, desde, ...mov } = g;
+      const { cuenta: c, transferencias: n, desde, destinos: delGrupo, ...mov } = g;
       const falta = money(c.objetivo - g.haber);
       movs.push({
         ...mov,
@@ -1521,6 +1526,7 @@ export class FinanzasProveedorService {
         ].filter(Boolean).join(' · '),
         transferencias: n,
         sinAplicar: money(g.haber - g.aplicado),
+        aplicadoA: juntarDestinos(delGrupo),
       });
     }
     /* «Modificar el pago» (19/11/2026): la última corrección de cada uno, leída de la auditoría. */
@@ -1565,6 +1571,7 @@ export class FinanzasProveedorService {
         destino: p.destino,
         aplicado: money(p.aplicado),
         sinAplicar: money(p.importe - p.aplicado),
+        aplicadoA: destinos.get(p.id) ?? [],
         referencia: p.referencia || '',
         cajaSesionId: p.cajaSesionId,
         usuarioNombre: p.usuarioNombre || '',

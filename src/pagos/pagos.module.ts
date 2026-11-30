@@ -46,6 +46,7 @@ import { exigirFueraDeCashflow, type OpcionesCashflow } from '../cashflow/vincul
 import { CuentasPropiasController, CuentasPropiasService, cuentaDeTransferencia, nombreCuentaSql } from './cuentas-propias';
 import { ajustePorAnulacion, exigirCuentaAbierta } from '../cafeteria/cuenta';
 import { bloqueosEdicion, diaAuditoria, pesosAuditoria, textoForma, type InfoEdicion } from './editar-pago';
+import type { DestinoPago } from './destinos';
 import {
   auditoria, cajaMovimientos, cajaSesiones, cobranzaPagos, cobranzas, comprobantes, cuentaDisponiblePagos, cuentasPropias, gastos, pagoFormas,
   proveedorAjustes, proveedorCompromisos, proveedorEcheqs, proveedorImputaciones, proveedorPagos, proveedores,
@@ -638,9 +639,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
     return porId;
   }
 
-  /** `{ pagoId => [{ etiqueta, importe }] }` en una sola consulta. */
-  private async destinosDe(ids: number[]) {
-    const porId = new Map<number, Array<{ etiqueta: string; importe: number }>>();
+  /** `{ pagoId => [{ etiqueta, importe }] }` en una sola consulta. Lo usan los listados de pagos y el estado de cuenta. */
+  async destinosDe(ids: number[]) {
+    const porId = new Map<number, DestinoPago[]>();
     if (!ids.length) return porId;
 
     const filas = await this.db.select({
