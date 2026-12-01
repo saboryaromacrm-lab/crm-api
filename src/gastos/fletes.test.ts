@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { coincideNumero, papelMasCercano, sugerirProveedor } from './fletes';
+import { coincideNumero, fleteReal, papelMasCercano, sugerirProveedor } from './fletes';
 
 test('el número escrito coincide con o sin punto de venta, con ceros o sin ellos', () => {
   const c = { puntoVenta: '0003', numero: 1234 };
@@ -57,4 +57,23 @@ test('el papel de una carga vieja: el del proveedor más cerca de la fecha del f
   assert.equal(papelMasCercano('2026-10-23T03:00:00Z', [
     { id: 7, tipo: 'liquidacion', fecha: '2026-10-21T03:00:00Z' }, { id: 8, tipo: 'factura', fecha: '2026-10-21T03:00:00Z' },
   ])?.id, 8);
+});
+
+test('flete real con papeles: contra esas entregas, y la factura + la liquidación del mismo día cuentan una vez', () => {
+  const r = fleteReal([
+    { monto: 121, entrega: { dia: '2026-11-03', monto: 2210 } },
+    { monto: 60.5, entrega: { dia: '2026-11-03', monto: 2210 } },
+    { monto: 30, entrega: null },
+  ], { monto: 999999, papeles: 9 });
+  assert.deepEqual(r, { flete: 211.5, renglones: 3, sinPapel: 1, base: 'papeles', compras: 2210, entregas: 1, pctReal: 8.2 });
+});
+
+test('flete real sin ningún papel vinculado: contra lo comprado en el período (aproximado)', () => {
+  const r = fleteReal([{ monto: 50, entrega: null }], { monto: 1000, papeles: 3 });
+  assert.deepEqual(r, { flete: 50, renglones: 1, sinPapel: 1, base: 'periodo', compras: 1000, entregas: 3, pctReal: 5 });
+});
+
+test('sin compras no hay %: no se inventa un número', () => {
+  assert.equal(fleteReal([{ monto: 50, entrega: null }], { monto: 0, papeles: 0 }).pctReal, null);
+  assert.equal(fleteReal([], { monto: 0, papeles: 0 }).pctReal, null);
 });

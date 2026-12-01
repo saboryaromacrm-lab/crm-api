@@ -52,7 +52,7 @@ import { juntarDestinos, type DestinoPago } from '../pagos/destinos';
 import { nombreCuentaSql } from '../pagos/cuentas-propias';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
-import { NETO_DEL_RENGLON, NETO_DE_LA_ENTREGA } from '../gastos/fletes';
+import { FINAL_DEL_RENGLON, FINAL_DE_LA_ENTREGA } from '../gastos/fletes';
 import { DiferenciasModule, DiferenciasService } from './diferencias.module';
 import {
   ECHEQ_EN_CARTERA, ECHEQ_VIVOS, deudaACuentaCorriente, faltaCompromiso, imputarEcheqTx, sinFacturaEcheq,
@@ -1704,7 +1704,8 @@ export class FinanzasProveedorService {
    * Fletes, así los dos % coinciden— y la pantalla lo dibuja como un renglón gris
    * debajo, sin debe ni haber. Solo los fletes ya vinculados a su papel: los que
    * esperan la factura no tienen a qué pedido pegarse. Si la entrega es un remito
-   * todavía sin facturar, no está en esta cuenta y su flete tampoco.
+   * todavía sin facturar, no está en esta cuenta y su flete tampoco. Flete y
+   * pedido van con IVA (1/12/2026, ver `gastos/fletes.ts`).
    */
   /**
    * LAS DIFERENCIAS DE ENTREGA DE CADA PAPEL (0248): lo que faltó o vino de
@@ -1723,7 +1724,7 @@ export class FinanzasProveedorService {
 
   private async colgarFletes(proveedorId: number, movs: any[]) {
     const r: any = await this.db.execute(sql`
-      select i.id, i.concepto, i.cantidad, ${NETO_DEL_RENGLON} as neto, ${NETO_DE_LA_ENTREGA} as entrega_neto,
+      select i.id, i.concepto, i.cantidad, ${FINAL_DEL_RENGLON} as monto, ${FINAL_DE_LA_ENTREGA} as entrega_monto,
              /* El papel de la entrega que está en esta cuenta (factura o liquidación), el primero que se cargó. */
              (select min(e.id) from comprobantes e
                where e.proveedor_id = c.proveedor_id and e.estado = 'confirmado' and e.tipo in ('factura', 'liquidacion')
@@ -1743,17 +1744,17 @@ export class FinanzasProveedorService {
     const enCosto = costo?.habitual == null ? null : Number(costo.habitual);
 
     /* Un renglón por entrega, colgado de su papel en esta cuenta. */
-    const porPapel = new Map<number, { neto: number; entregaNeto: number; items: any[] }>();
+    const porPapel = new Map<number, { monto: number; montoEntrega: number; items: any[] }>();
     for (const x of renglones) {
       if (x.ancla == null) continue;
       const ancla = Number(x.ancla);
-      const e = porPapel.get(ancla) ?? { neto: 0, entregaNeto: money(Number(x.entrega_neto)), items: [] };
-      const neto = money(Number(x.neto));
-      e.neto = money(e.neto + neto);
+      const e = porPapel.get(ancla) ?? { monto: 0, montoEntrega: money(Number(x.entrega_monto)), items: [] };
+      const monto = money(Number(x.monto));
+      e.monto = money(e.monto + monto);
       e.items.push({
         itemId: Number(x.id), gastoId: Number(x.gasto_id), fecha: x.fecha, transporte: String(x.transporte ?? ''),
         numero: x.numero ? `${x.letra ? `${x.letra} ` : ''}${x.numero}` : '', concepto: String(x.concepto ?? ''),
-        cantidad: x.cantidad == null ? null : Number(x.cantidad), neto,
+        cantidad: x.cantidad == null ? null : Number(x.cantidad), monto,
       });
       porPapel.set(ancla, e);
     }
@@ -1761,9 +1762,9 @@ export class FinanzasProveedorService {
       const e = m.kind === 'comprobante' ? porPapel.get(m.id) : undefined;
       if (!e) continue;
       m.flete = {
-        neto: e.neto,
-        netoEntrega: e.entregaNeto,
-        pct: e.entregaNeto > 0 ? Math.round((e.neto / e.entregaNeto) * 1000) / 10 : null,
+        monto: e.monto,
+        montoEntrega: e.montoEntrega,
+        pct: e.montoEntrega > 0 ? Math.round((e.monto / e.montoEntrega) * 1000) / 10 : null,
         enCosto,
         items: e.items,
       };

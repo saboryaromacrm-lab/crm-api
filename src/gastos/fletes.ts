@@ -87,17 +87,59 @@ export function papelMasCercano<P extends { fecha: Date | string; tipo?: string 
   return cerca[0].p;
 }
 
+/* ------------------------- el % real ------------------------- */
+
+const money = (n: number) => Math.round(n * 100) / 100;
+
+/** Un renglón de flete de un proveedor: lo que costó y, si ya tiene papel, su entrega (el día y lo comprado ese día). */
+export type RenglonFlete = { monto: number; entrega: { dia: string; monto: number } | null };
+
+/**
+ * EL FLETE REAL DE UN PROVEEDOR: lo pagado al transporte contra lo que trajo (los dos
+ * con IVA). Con fletes vinculados a su factura o remito, contra ESAS entregas: es
+ * lo exacto (el flete de noviembre puede ser de la factura de octubre). Sin ninguno
+ * vinculado, contra lo comprado en el período: una aproximación, y `base` dice cuál fue.
+ */
+export function fleteReal(renglones: RenglonFlete[], periodo: { monto: number; papeles: number }) {
+  let flete = 0;
+  let fleteConPapel = 0;
+  const entregas = new Map<string, number>();
+  for (const r of renglones) {
+    flete += r.monto;
+    if (r.entrega) { fleteConPapel += r.monto; entregas.set(r.entrega.dia, r.entrega.monto); }
+  }
+  const comprasPapeles = [...entregas.values()].reduce((a, n) => a + n, 0);
+  const conPapeles = comprasPapeles > 0;
+  const [parte, compras] = conPapeles ? [fleteConPapel, comprasPapeles] : [flete, periodo.monto];
+  return {
+    flete: money(flete),
+    renglones: renglones.length,
+    sinPapel: renglones.filter((r) => !r.entrega).length,
+    base: conPapeles ? 'papeles' as const : 'periodo' as const,
+    compras: money(compras),
+    entregas: conPapeles ? entregas.size : periodo.papeles,
+    pctReal: compras > 0 ? Math.round((parte / compras) * 1000) / 10 : null,
+  };
+}
+
 /* ------------------------- consultas compartidas ------------------------- */
 
 type Ejecutor = { execute: (q: any) => Promise<any> };
 const filas = (r: any) => (r?.rows ?? r) as any[];
 
-/**
- * LO QUE UN RENGLÓN DE FLETE CUESTA SIN IVA: su parte del neto del gasto. Sirve
- * para los dos modos de carga (renglones netos de factura A o finales con el IVA
- * adentro): neto del gasto × monto del renglón / suma de los renglones.
+/*
+ * LOS FLETES SE MUESTRAN CON IVA (1/12/2026, pedido del dueño: «siempre tiene que
+ * mostrar final con IVA»): lo que cuesta el flete y lo que vale la entrega, los dos
+ * con su IVA y sin percepciones. La liquidación no tiene IVA: entra por lo que se paga.
  */
-export const NETO_DEL_RENGLON = sql.raw(`(i.monto * g.neto / nullif((select sum(x.monto) from gasto_items x where x.gasto_id = g.id), 0))`);
+
+/**
+ * LO QUE CUESTA UN RENGLÓN DE FLETE: su parte del gasto con IVA. Sirve para los dos
+ * modos de carga (renglones netos de factura A o finales con el IVA adentro):
+ * (neto + IVA del gasto) × monto del renglón / suma de los renglones.
+ */
+export const FINAL_DEL_RENGLON = sql.raw(
+  `(i.monto * (g.neto + g.iva) / nullif((select sum(x.monto) from gasto_items x where x.gasto_id = g.id), 0))`);
 
 /**
  * LA ENTREGA de un papel `c`: todos los papeles de ese proveedor de ese mismo día. El
@@ -105,17 +147,61 @@ export const NETO_DEL_RENGLON = sql.raw(`(i.monto * g.neto / nullif((select sum(
  * las dos: el % del flete se mide contra la entrega, no contra una mitad (mismo
  * criterio que «esta compra vino distinta»: los papeles de ese día).
  */
-export const NETO_DE_LA_ENTREGA = sql.raw(`(select sum(e.subtotal_neto) from comprobantes e
+const deLaEntrega = (cuenta: string) => sql.raw(`(select ${cuenta} from comprobantes e
   where e.proveedor_id = c.proveedor_id and e.estado = 'confirmado' and e.tipo in ('factura', 'remito', 'liquidacion')
     and e.fecha::date = c.fecha::date)`);
-export const PAPELES_DE_LA_ENTREGA = sql.raw(`(select count(*)::int from comprobantes e
-  where e.proveedor_id = c.proveedor_id and e.estado = 'confirmado' and e.tipo in ('factura', 'remito', 'liquidacion')
-    and e.fecha::date = c.fecha::date)`);
+export const FINAL_DE_LA_ENTREGA = deLaEntrega('sum(e.subtotal_neto + e.iva_total)');
+export const PAPELES_DE_LA_ENTREGA = deLaEntrega('count(*)::int');
+
+/**
+ * EL FLETE % QUE YA ESTÁ EN EL COSTO: el que tienen la mayoría de los formatos (por
+ * lista) del proveedor, y el rango. De todos los proveedores, o de uno.
+ */
+export async function fleteEnCosto(db: Ejecutor, proveedorId?: number) {
+  const r = await db.execute(sql`
+    select proveedor_id, min(flete) as min, max(flete) as max, mode() within group (order by flete) as habitual
+      from producto_proveedores
+     where modo_costo = 'lista' ${proveedorId == null ? sql`` : sql`and proveedor_id = ${proveedorId}`}
+     group by 1`);
+  return new Map(filas(r).map((c) => [Number(c.proveedor_id), { min: Number(c.min), max: Number(c.max), habitual: Number(c.habitual) }]));
+}
+
+/**
+ * EL FLETE REAL DE UN PROVEEDOR, CON IVA, en los últimos `meses` (30/11/2026, pedido del
+ * dueño: «abajo del flete %, cuánto tiene que rondar»; «los costos de flete, siempre con
+ * el precio final CON IVA»). Lo pagado al transporte (neto + IVA) contra lo comprado
+ * (neto + IVA de sus papeles); al lado, el flete % que ya cargan sus formatos.
+ */
+export async function fleteRealConIva(db: Ejecutor, proveedorId: number, meses = 6) {
+  const desde = sql`now() - make_interval(months => ${meses})`;
+  const [renglones, [periodo], enCosto] = await Promise.all([
+    db.execute(sql`
+      select ${FINAL_DEL_RENGLON} as monto, to_char(c.fecha, 'YYYY-MM-DD') as dia, ${FINAL_DE_LA_ENTREGA} as entrega
+        from gasto_items i join gastos g on g.id = i.gasto_id
+        left join comprobantes c on c.id = i.flete_comprobante_id
+       where i.flete_origen = 'proveedor' and i.flete_proveedor_id = ${proveedorId}
+         and g.estado <> 'anulado' and g.fecha >= ${desde}`).then(filas),
+    db.execute(sql`
+      select coalesce(sum(c.subtotal_neto + c.iva_total), 0) as monto, count(*)::int as papeles
+        from comprobantes c
+       where c.proveedor_id = ${proveedorId} and c.estado = 'confirmado' and c.tipo in ('factura', 'remito', 'liquidacion')
+         and c.fecha >= ${desde}`).then(filas),
+    fleteEnCosto(db, proveedorId),
+  ]);
+  return {
+    proveedorId, meses,
+    ...fleteReal(
+      renglones.map((x) => ({ monto: Number(x.monto) || 0, entrega: x.dia ? { dia: String(x.dia), monto: Number(x.entrega) || 0 } : null })),
+      { monto: Number(periodo?.monto) || 0, papeles: Number(periodo?.papeles) || 0 },
+    ),
+    enCosto: enCosto.get(proveedorId) ?? null,
+  };
+}
 
 /** Los fletes de este proveedor que todavía no tienen su factura o remito vinculado. */
 export async function fletesSinPapel(db: Ejecutor, proveedorId: number) {
   const r = await db.execute(sql`
-    select i.id, i.concepto, i.cantidad, i.flete_referencia as referencia, ${NETO_DEL_RENGLON} as neto,
+    select i.id, i.concepto, i.cantidad, i.flete_referencia as referencia, ${FINAL_DEL_RENGLON} as monto,
            g.id as gasto_id, g.fecha, g.letra, g.numero, coalesce(t.nombre, g.proveedor_texto) as transporte
       from gasto_items i
       join gastos g on g.id = i.gasto_id
@@ -126,7 +212,7 @@ export async function fletesSinPapel(db: Ejecutor, proveedorId: number) {
      limit 50`);
   return filas(r).map((x) => ({
     id: Number(x.id), concepto: String(x.concepto), cantidad: x.cantidad == null ? null : Number(x.cantidad),
-    referencia: String(x.referencia ?? ''), neto: Math.round(Number(x.neto) * 100) / 100,
+    referencia: String(x.referencia ?? ''), monto: money(Number(x.monto)),
     gastoId: Number(x.gasto_id), fecha: x.fecha, letra: x.letra, numero: String(x.numero ?? ''), transporte: String(x.transporte ?? ''),
   }));
 }
@@ -152,13 +238,13 @@ export async function desvincularFletes(tx: Ejecutor, comprobanteId: number) {
 
 /**
  * Los fletes de la ENTREGA de un comprobante (sus fletes y los de los otros papeles del
- * proveedor de ese día), para su detalle: con el neto de la entrega se mide el %.
+ * proveedor de ese día), para su detalle: con lo que vale la entrega se mide el %.
  */
 export async function fletesDelComprobante(db: Ejecutor, comprobanteId: number) {
   const [entrega] = filas(await db.execute(sql`
-    select ${NETO_DE_LA_ENTREGA} as neto, ${PAPELES_DE_LA_ENTREGA} as papeles from comprobantes c where c.id = ${comprobanteId}`));
+    select ${FINAL_DE_LA_ENTREGA} as monto, ${PAPELES_DE_LA_ENTREGA} as papeles from comprobantes c where c.id = ${comprobanteId}`));
   const r = await db.execute(sql`
-    select i.id, i.concepto, ${NETO_DEL_RENGLON} as neto, g.id as gasto_id, g.fecha, g.letra, g.numero,
+    select i.id, i.concepto, ${FINAL_DEL_RENGLON} as monto, g.id as gasto_id, g.fecha, g.letra, g.numero,
            coalesce(t.nombre, g.proveedor_texto) as transporte
       from gasto_items i join gastos g on g.id = i.gasto_id left join proveedores t on t.id = g.proveedor_id
       join comprobantes p on p.id = i.flete_comprobante_id
@@ -166,10 +252,10 @@ export async function fletesDelComprobante(db: Ejecutor, comprobanteId: number) 
      where p.proveedor_id = c.proveedor_id and p.fecha::date = c.fecha::date and p.estado = 'confirmado' and g.estado <> 'anulado'
      order by g.fecha, i.id`);
   return {
-    netoEntrega: Math.round(Number(entrega?.neto ?? 0) * 100) / 100,
+    montoEntrega: money(Number(entrega?.monto ?? 0)),
     papelesEntrega: Number(entrega?.papeles ?? 0),
     fletes: filas(r).map((x) => ({
-      id: Number(x.id), concepto: String(x.concepto), neto: Math.round(Number(x.neto) * 100) / 100,
+      id: Number(x.id), concepto: String(x.concepto), monto: money(Number(x.monto)),
       gastoId: Number(x.gasto_id), fecha: x.fecha, letra: x.letra, numero: String(x.numero ?? ''), transporte: String(x.transporte ?? ''),
     })),
   };

@@ -36,8 +36,8 @@ import {
   auditoria, comprobantes, gastoAdjuntos, gastoCategorias, gastos, gastoItems, gastosRecurrentes, proveedores, sucursales, usuarios,
 } from '../db/schema';
 import {
-  NETO_DE_LA_ENTREGA, NETO_DEL_RENGLON, ORIGENES_FLETE, PAPELES_DE_LA_ENTREGA, TIPOS_CON_FLETE, coincideNumero, papelMasCercano,
-  sugerirProveedor, type FleteOrigen,
+  FINAL_DE_LA_ENTREGA, FINAL_DEL_RENGLON, ORIGENES_FLETE, PAPELES_DE_LA_ENTREGA, TIPOS_CON_FLETE, coincideNumero, fleteEnCosto, fleteReal,
+  papelMasCercano, sugerirProveedor, type FleteOrigen, type RenglonFlete,
 } from './fletes';
 
 /**
@@ -995,8 +995,8 @@ export class GastosService {
 
   /**
    * EL FLETE REAL DE CADA PROVEEDOR en el período: lo que se le pagó al transporte por
-   * traer su mercadería (sin IVA, por la fecha de la factura del transporte) contra lo
-   * que se le compró (neto de sus facturas, remitos y liquidaciones), y al lado el
+   * traer su mercadería (con IVA, por la fecha de la factura del transporte) contra lo
+   * que se le compró (con IVA: sus facturas, remitos y liquidaciones), y al lado el
    * flete % que cargan sus formatos de compra (lo que ya está en el costo). Con el
    * detalle renglón por renglón y las cargas viejas sin asignar, con su sugerencia.
    */
@@ -1009,10 +1009,10 @@ export class GastosService {
     const filas = async (consulta: any) => { const r: any = await this.db.execute(consulta); return (r.rows ?? r) as any[]; };
     const [renglones, compras, enCosto, viejos, transportes, sinMarcar, padron] = await Promise.all([
       filas(sql`
-        select i.id, i.concepto, i.cantidad, i.flete_origen, i.flete_proveedor_id, i.flete_referencia, ${NETO_DEL_RENGLON} as neto,
+        select i.id, i.concepto, i.cantidad, i.flete_origen, i.flete_proveedor_id, i.flete_referencia, ${FINAL_DEL_RENGLON} as monto,
                o.nombre as proveedor, g.id as gasto_id, g.fecha, g.letra, g.numero, coalesce(t.nombre, g.proveedor_texto) as transporte,
                c.id as papel_id, c.tipo as papel_tipo, c.letra as papel_letra, c.punto_venta as papel_pv, c.numero as papel_numero,
-               to_char(c.fecha, 'YYYY-MM-DD') as papel_dia, ${NETO_DE_LA_ENTREGA} as entrega_neto, ${PAPELES_DE_LA_ENTREGA} as entrega_papeles
+               to_char(c.fecha, 'YYYY-MM-DD') as papel_dia, ${FINAL_DE_LA_ENTREGA} as entrega_monto, ${PAPELES_DE_LA_ENTREGA} as entrega_papeles
           from gasto_items i join gastos g on g.id = i.gasto_id
           left join proveedores t on t.id = g.proveedor_id
           left join proveedores o on o.id = i.flete_proveedor_id
@@ -1020,15 +1020,13 @@ export class GastosService {
          where i.flete_origen is not null and g.estado <> 'anulado' and g.fecha >= ${ini} and g.fecha <= ${fin}
          order by g.fecha desc, i.id`),
       filas(sql`
-        select c.proveedor_id, sum(c.subtotal_neto) as neto, count(*)::int as papeles
+        select c.proveedor_id, sum(c.subtotal_neto + c.iva_total) as monto, count(*)::int as papeles
           from comprobantes c
          where c.estado = 'confirmado' and c.tipo in ('factura', 'remito', 'liquidacion') and c.fecha >= ${ini} and c.fecha <= ${fin}
          group by 1`),
-      /* El flete % de sus formatos: el que tienen la mayoría de sus productos (y el rango). */
-      filas(sql`select proveedor_id, min(flete) as min, max(flete) as max, mode() within group (order by flete) as habitual
-                  from producto_proveedores where modo_costo = 'lista' group by 1`),
+      fleteEnCosto(this.db),
       filas(sql`
-        select i.id, i.concepto, i.cantidad, ${NETO_DEL_RENGLON} as neto, g.id as gasto_id, g.fecha, g.letra, g.numero, t.nombre as transporte
+        select i.id, i.concepto, i.cantidad, ${FINAL_DEL_RENGLON} as monto, g.id as gasto_id, g.fecha, g.letra, g.numero, t.nombre as transporte
           from gasto_items i join gastos g on g.id = i.gasto_id join proveedores t on t.id = g.proveedor_id
          where t.trae_mercaderia and i.flete_origen is null and g.estado <> 'anulado' and g.tipo_doc <> 'nota_credito'
          order by g.fecha desc, i.id
@@ -1045,50 +1043,36 @@ export class GastosService {
     ]);
     const pct = (parte: number, todo: number) => (todo > 0 ? Math.round((parte / todo) * 1000) / 10 : null);
     const detalle = renglones.map((x) => {
-      const neto = money(Number(x.neto));
-      const entregaNeto = money(Number(x.entrega_neto));
+      const monto = money(Number(x.monto));
+      const montoEntrega = money(Number(x.entrega_monto));
       return {
         itemId: Number(x.id), gastoId: Number(x.gasto_id), fecha: x.fecha, transporte: String(x.transporte ?? ''),
         numero: x.numero ? `${x.letra} ${x.numero}` : '', concepto: String(x.concepto), cantidad: x.cantidad == null ? null : Number(x.cantidad),
-        neto, origen: x.flete_origen as FleteOrigen,
+        monto, origen: x.flete_origen as FleteOrigen,
         proveedorId: x.flete_proveedor_id == null ? null : Number(x.flete_proveedor_id), proveedor: x.proveedor ?? null,
         referencia: String(x.flete_referencia ?? ''),
         papel: x.papel_id == null ? null : {
           id: Number(x.papel_id), tipo: x.papel_tipo, letra: x.papel_letra, puntoVenta: x.papel_pv,
           numero: x.papel_numero == null ? null : Number(x.papel_numero),
           /* La entrega: este papel y los otros del proveedor de ese día (la otra mitad). */
-          dia: String(x.papel_dia), netoEntrega: entregaNeto, papelesEntrega: Number(x.entrega_papeles), pct: pct(neto, entregaNeto),
+          dia: String(x.papel_dia), montoEntrega, papelesEntrega: Number(x.entrega_papeles), pct: pct(monto, montoEntrega),
         },
       };
     });
-    const comprasDe = new Map(compras.map((c) => [Number(c.proveedor_id), { neto: money(Number(c.neto)), papeles: Number(c.papeles) }]));
-    const costoDe = new Map(enCosto.map((c) => [Number(c.proveedor_id), { min: Number(c.min), max: Number(c.max), habitual: Number(c.habitual) }]));
-    /*
-     * EL % REAL. Con fletes vinculados a su factura o remito, contra ESOS papeles: es lo
-     * exacto (el flete de noviembre puede ser de la factura de octubre). Sin ninguno
-     * vinculado, contra lo comprado en el período: una aproximación, y se dice cuál fue.
-     */
-    type Acum = { id: number; nombre: string; flete: number; renglones: number; sinPapel: number; fleteConPapel: number; entregas: Map<string, number> };
-    const porProveedor = new Map<number, Acum>();
+    const comprasDe = new Map(compras.map((c) => [Number(c.proveedor_id), { monto: money(Number(c.monto)), papeles: Number(c.papeles) }]));
+    /* El % real de cada proveedor, con IVA (ver `fleteReal`). */
+    const porProveedor = new Map<number, { nombre: string; renglones: RenglonFlete[] }>();
     for (const d of detalle) {
       if (d.origen !== 'proveedor' || d.proveedorId == null) continue;
-      const p = porProveedor.get(d.proveedorId)
-        ?? { id: d.proveedorId, nombre: d.proveedor ?? '', flete: 0, renglones: 0, sinPapel: 0, fleteConPapel: 0, entregas: new Map() };
-      p.flete = money(p.flete + d.neto);
-      p.renglones += 1;
-      if (d.papel) { p.fleteConPapel = money(p.fleteConPapel + d.neto); p.entregas.set(d.papel.dia, d.papel.netoEntrega); } else p.sinPapel += 1;
+      const p = porProveedor.get(d.proveedorId) ?? { nombre: d.proveedor ?? '', renglones: [] as RenglonFlete[] };
+      p.renglones.push({ monto: d.monto, entrega: d.papel ? { dia: d.papel.dia, monto: d.papel.montoEntrega } : null });
       porProveedor.set(d.proveedorId, p);
     }
-    const proveedoresRes = [...porProveedor.values()].map(({ entregas, fleteConPapel, ...p }) => {
-      const netoPapeles = money([...entregas.values()].reduce((a, n) => a + n, 0));
-      const periodo = comprasDe.get(p.id) ?? { neto: 0, papeles: 0 };
-      const conPapeles = netoPapeles > 0;
-      return {
-        ...p, base: conPapeles ? 'papeles' as const : 'periodo' as const,
-        compras: conPapeles ? netoPapeles : periodo.neto, entregas: conPapeles ? entregas.size : periodo.papeles,
-        pctReal: conPapeles ? pct(fleteConPapel, netoPapeles) : pct(p.flete, periodo.neto), enCosto: costoDe.get(p.id) ?? null,
-      };
-    }).sort((a, b) => b.flete - a.flete);
+    const proveedoresRes = [...porProveedor].map(([id, p]) => ({
+      id, nombre: p.nombre,
+      ...fleteReal(p.renglones, comprasDe.get(id) ?? { monto: 0, papeles: 0 }),
+      enCosto: enCosto.get(id) ?? null,
+    })).sort((a, b) => b.flete - a.flete);
     const otros = detalle.filter((d) => d.origen === 'otro');
     const viejosConSugerido = viejos.map((x) => ({ x, s: sugerirProveedor(String(x.concepto), padron) }));
     /* Un papel se sugiere a UN solo flete de la tanda: si dos fletes caen en el mismo, el segundo se elige a mano. */
@@ -1104,7 +1088,7 @@ export class GastosService {
     return {
       desde, hasta,
       proveedores: proveedoresRes,
-      otros: { neto: money(otros.reduce((a, d) => a + d.neto, 0)), renglones: otros.length },
+      otros: { monto: money(otros.reduce((a, d) => a + d.monto, 0)), renglones: otros.length },
       detalle,
       sinAsignar: viejosConSugerido.map(({ x, s }) => {
         const cercano = s ? papelMasCercano(x.fecha, papelesLibres.filter((c) => Number(c.proveedor_id) === s.id)) : null;
@@ -1113,7 +1097,7 @@ export class GastosService {
         return {
           itemId: Number(x.id), gastoId: Number(x.gasto_id), fecha: x.fecha, transporte: String(x.transporte),
           numero: x.numero ? `${x.letra} ${x.numero}` : '', concepto: String(x.concepto),
-          cantidad: x.cantidad == null ? null : Number(x.cantidad), neto: money(Number(x.neto)),
+          cantidad: x.cantidad == null ? null : Number(x.cantidad), monto: money(Number(x.monto)),
           sugerido: s ? { id: s.id, nombre: s.nombre } : null,
           papelSugerido: papel ? {
             id: Number(papel.id), tipo: papel.tipo, letra: papel.letra, puntoVenta: papel.punto_venta,

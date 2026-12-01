@@ -22,7 +22,7 @@ import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { ALICUOTAS_IVA, ALICUOTAS_TEXTO } from '../common/iva';
 import { TIPOS_CON_PRUEBA, comoRenglonesDelPie, separarPruebas } from './renglones-prueba';
 import { ventasACambiar } from './venta-por-bulto';
-import { TIPOS_CON_FLETE, desvincularFletes, fletesDelComprobante, fletesSinPapel, vincularFletes } from '../gastos/fletes';
+import { TIPOS_CON_FLETE, desvincularFletes, fleteRealConIva, fletesDelComprobante, fletesSinPapel, vincularFletes } from '../gastos/fletes';
 import { esJefe, tienePermiso } from '../auth/auth.guard';
 import { imputarEcheqTx } from '../proveedores/echeqs';
 import { etiquetaDoc } from '../common/documentos';
@@ -876,6 +876,10 @@ export class ComprobantesService {
 
   fletesSinPapel(proveedorId: number) {
     return fletesSinPapel(this.db, proveedorId);
+  }
+
+  fleteReal(proveedorId: number) {
+    return fleteRealConIva(this.db, proveedorId);
   }
 
   /** Lo que costó traerla (0244): los fletes del transporte vinculados a este papel. */
@@ -2914,6 +2918,13 @@ export class ComprobantesController {
   @Get('fletes-sin-papel/:proveedorId')
   fletesSinPapel(@Param('proveedorId', ParseIntPipe) proveedorId: number) {
     return this.svc.fletesSinPapel(proveedorId);
+  }
+
+  /** El flete real del proveedor con IVA (30/11/2026): la referencia debajo del flete % de su formato de compra. */
+  @Get('flete-real/:proveedorId')
+  @Permiso('compras.productos', 'compras.facturacion')
+  fleteReal(@Param('proveedorId', ParseIntPipe) proveedorId: number) {
+    return this.svc.fleteReal(proveedorId);
   }
 
   /** Las facturas que una NC/ND de este proveedor puede ajustar, con su saldo. */
