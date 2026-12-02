@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agrupar, claseConcepto, cuadrarEfectivo, deDondeSalio, esPagoEnEfectivo, estimarSaldo, grupoCobro, grupoDelPago, suma, sumarFugas } from './plata';
+import { agrupar, bordesDelMes, cambioEnElMes, claseConcepto, cuadrarEfectivo, deDondeSalio, diaAnterior, esMes, esPagoEnEfectivo, estimarSaldo, grupoCobro, grupoDelPago, suma, sumarFugas } from './plata';
 
 test('los conceptos por su nombre: lo interno no es plata que se fue', () => {
   assert.equal(claseConcepto('Depósito en el banco'), 'interno');
@@ -73,4 +73,26 @@ test('un pago es efectivo si sale en billetes (también el depósito y el efecti
   assert.equal(esPagoEnEfectivo('echeq', false), false);
   assert.equal(deDondeSalio({ medio: 'efectivo' }), 'Efectivo que no salió de ninguna caja');
   assert.equal(deDondeSalio({ medio: 'efectivo', deCf: true }), 'Efectivo de la caja central');
+});
+
+test('los bordes de un mes: empieza al cierre del mes anterior, termina al cierre de su último día', () => {
+  assert.deepEqual(bordesDelMes('2026-11', '2026-12-02'), { desde: '2026-11-01', hasta: '2026-11-30', cierreAnterior: '2026-10-31', enCurso: false, futuro: false });
+  assert.deepEqual(bordesDelMes('2026-03', '2026-12-02').cierreAnterior, '2026-02-28');
+  assert.equal(bordesDelMes('2028-03', '2028-12-02').cierreAnterior, '2028-02-29');
+  assert.equal(bordesDelMes('2027-01', '2027-02-10').cierreAnterior, '2026-12-31');
+  const enCurso = bordesDelMes('2026-12', '2026-12-02');
+  assert.equal(enCurso.enCurso, true);
+  assert.equal(enCurso.hasta, '2026-12-02');
+  assert.equal(bordesDelMes('2027-01', '2026-12-02').futuro, true);
+  assert.equal(diaAnterior('2026-12-01'), '2026-11-30');
+});
+
+test('un mes válido y el cambio del principio al final', () => {
+  assert.equal(esMes('2026-11'), true);
+  assert.equal(esMes('2026-13'), false);
+  assert.equal(esMes('2026-1'), false);
+  assert.equal(esMes(undefined), false);
+  assert.equal(cambioEnElMes(100, 250.555), 150.56);
+  assert.equal(cambioEnElMes(null, 10), null);
+  assert.equal(cambioEnElMes(10, null), null);
 });

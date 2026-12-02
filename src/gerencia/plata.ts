@@ -165,3 +165,38 @@ export function cuadrarEfectivo(c: { inicio: number; fin: number; entro: number;
 
 /** Un día 'AAAA-MM-DD' válido. */
 export const esDia = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
+
+/** Un mes 'AAAA-MM' válido. */
+export const esMes = (s: unknown): s is string => typeof s === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(s);
+
+/** El día anterior a 'AAAA-MM-DD' (por calendario, sin husos). */
+export function diaAnterior(dia: string): string {
+  const d = new Date(`${dia}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * LOS BORDES DE UN MES para «¿Cómo terminé el mes?» (2/12/2026): la foto al
+ * empezar es la del cierre del último día del mes anterior; la del final, la
+ * del cierre de su último día. El mes en curso termina «ahora» (`enCurso`), y
+ * un mes que todavía no empezó no tiene foto.
+ */
+export function bordesDelMes(mes: string, hoy: string) {
+  const [a, m] = mes.split('-').map(Number);
+  const desde = `${mes}-01`;
+  const ultimo = new Date(Date.UTC(a, m, 0)).toISOString().slice(0, 10);
+  const enCurso = desde <= hoy && hoy <= ultimo;
+  return {
+    desde,
+    hasta: enCurso ? hoy : ultimo,
+    /** El día cuyo cierre es la foto «al empezar». */
+    cierreAnterior: diaAnterior(desde),
+    enCurso,
+    futuro: desde > hoy,
+  };
+}
+
+/** Cuánto cambió un número del principio al final del mes (null si falta alguna de las dos puntas). */
+export const cambioEnElMes = (inicio: number | null | undefined, fin: number | null | undefined) =>
+  inicio == null || fin == null ? null : r2(Number(fin) - Number(inicio));

@@ -22,7 +22,7 @@
  * Solo el dueño (`gerencia.cashflow`): muestra la caja central.
  */
 import { BadRequestException, Body, Controller, Get, Inject, Injectable, Module, NotFoundException, Param, ParseIntPipe, Post, Query } from '@nestjs/common';
-import { IsBoolean, IsInt, IsNumber, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsInt, IsNumber, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { sql } from 'drizzle-orm';
 import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
@@ -32,7 +32,7 @@ import { FinanzasProveedorModule, FinanzasProveedorService } from '../proveedore
 import { PERMISO_CASHFLOW } from '../cashflow/a-controlar';
 import {
   ORDEN_ENTRADA, ORDEN_SALIDA, TEXTO_ENTRADA, TEXTO_MEDIO, TEXTO_SALIDA, agrupar, claseConcepto, deDondeSalio, esDia,
-  estimarSaldo, grupoCobro, grupoDelPago, r2, suma, sumarFugas, esPagoEnEfectivo, cuadrarEfectivo,
+  estimarSaldo, grupoCobro, grupoDelPago, r2, suma, sumarFugas, esPagoEnEfectivo, cuadrarEfectivo, esMes, bordesDelMes, cambioEnElMes,
 } from './plata';
 
 const ZONA = 'America/Argentina/Buenos_Aires';
@@ -67,6 +67,11 @@ export class SaldoCuentaDto {
   @IsOptional() @IsString() @MaxLength(300) nota?: string;
   /** Marca esta cuenta como la de Mercado Pago conectada al ERP (una sola). */
   @IsOptional() @IsBoolean() esMercadoPago?: boolean;
+  /**
+   * El saldo AL CIERRE de un día ya pasado (0252), mirando el resumen: para
+   * cerrar un mes. Sin `dia`, es el saldo de ahora.
+   */
+  @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'El día va como AAAA-MM-DD.' }) dia?: string;
   @IsBoolean() confirmado!: boolean;
 }
 export class AnularSaldoDto {
@@ -112,6 +117,169 @@ export class PlataService {
     };
   }
 
+  /* ------------------------- ¿Cómo terminé el mes? ------------------------- */
+
+  /**
+   * «¿CÓMO TERMINÉ EL MES?» (2/12/2026, pedido del dueño: «quiero una vista POR
+   * MES, para saber cómo terminé exactamente un mes que elija»). Dos fotos con
+   * la MISMA regla —al cierre del último día del mes anterior y al cierre del
+   * último día del mes (o ahora, si está en curso)— y lo que entró y salió en el
+   * medio. Cada foto dice qué no sabe: sin eso, «exactamente» sería mentira.
+   */
+  async verMes(mes: string) {
+    if (!esMes(mes)) throw new BadRequestException('El mes va como AAAA-MM.');
+    const hoy = hoyAr();
+    const b = bordesDelMes(mes, hoy);
+    if (b.futuro) throw new BadRequestException('Ese mes todavía no empezó.');
+    const [inicio, fin, periodo] = await Promise.all([this.fotoAl(b.cierreAnterior), this.fotoAl(b.hasta), this.periodo(b.desde, b.hasta)]);
+    /* «Tenés» y la posición se comparan solo si las dos fotos están completas: si no, el cambio mezclaría plata que no se sabe. */
+    const completas = inicio.completa && fin.completa;
+    const filasCambio = {
+      efectivo: cambioEnElMes(inicio.efectivo?.total, fin.efectivo?.total),
+      tenes: completas ? cambioEnElMes(inicio.tenes, fin.tenes) : null,
+      teDeben: cambioEnElMes(inicio.teDeben, fin.teDeben),
+      debes: cambioEnElMes(inicio.debesTotal, fin.debesTotal),
+      posicion: completas ? cambioEnElMes(inicio.posicion, fin.posicion) : null,
+    };
+    return { mes, ...b, hoy, inicio, fin, cambio: filasCambio, periodo };
+  }
+
+  /**
+   * LA FOTO AL CIERRE DE UN DÍA (o ahora, si es hoy): lo mismo que «¿Dónde
+   * estoy parado?», armado con lo que ya había pasado hasta ese momento.
+   *   · efectivo  `efectivoEn`, la misma del cuadre (caja central, sobres sin
+   *               controlar, cajas abiertas y fondos guardados en los locales).
+   *               Antes de que arranque el Cash Flow no hay caja central: no se sabe.
+   *   · cuentas   el último saldo cargado HASTA ese momento + lo que el ERP sabe
+   *               que entró y salió hasta el cierre del día. Sin saldo cargado
+   *               antes, no se sabe (no se inventa hacia atrás).
+   *   · MP        lo cobrado hasta ese momento que se liberaba después.
+   *   · te deben  ventas en cuenta corriente hasta ese momento, menos lo cobrado
+   *               y las notas de crédito hasta ese momento.
+   *   · debés     el saldo de cada proveedor con sus papeles, gastos, ajustes y
+   *               pagos hasta ese momento (la fórmula del estado de cuenta), los
+   *               gastos que no están en esa vitrina y los echeqs a terceros.
+   */
+  private async fotoAl(dia: string) {
+    const [tt] = filas(await this.db.execute(sql`
+      select least(now(), ((${dia}::date + 1)::timestamp at time zone ${ZONA})) as t,
+             ((${dia}::date + 1)::timestamp at time zone ${ZONA}) > now() as "esAhora"`));
+    const t = new Date(tt.t).toISOString();
+    const hasta = { t, dia };
+    const [caja] = filas(await this.db.execute(sql`select fecha_inicio::text as "fechaInicio" from cashflow_caja limit 1`));
+    const sabeEfectivo = !!caja && dia >= caja.fechaInicio;
+    const [efectivo, cuentas, mp, teDeben, debes] = await Promise.all([
+      sabeEfectivo ? this.efectivoEn(t, caja.fechaInicio) : Promise.resolve(null),
+      this.cuentasAl(hasta),
+      this.mercadoPagoAl(hasta),
+      this.teDebenAl(t),
+      this.debesAl(t),
+    ]);
+    const enCuentas = r2(cuentas.reduce((a, c) => a + (c.estimado ?? 0), 0));
+    const faltan: string[] = [];
+    if (!sabeEfectivo) faltan.push(caja ? `El Cash Flow arrancó el ${caja.fechaInicio}: antes no hay caja central, el efectivo no se sabe.` : 'El Cash Flow no arrancó: el efectivo no se sabe.');
+    const sinSaldo = cuentas.filter((c) => c.estimado == null).map((c) => c.nombre);
+    if (sinSaldo.length) faltan.push(`Sin saldo cargado a esa fecha: ${sinSaldo.join(', ')}. Esa plata no está en «Tenés».`);
+    if (mp.conectada && !mp.sabe) faltan.push(`Mercado Pago a liberar: los cobros se bajan desde el ${ARRANQUE_MP}, antes no se sabe.`);
+    const tenes = r2((efectivo?.total ?? 0) + enCuentas + (mp.conectada && mp.sabe ? mp.aLiberar : 0));
+    const debesTotal = r2(debes.proveedores + debes.gastosSinVitrina + debes.echeqsTerceros.total);
+    return {
+      dia, instante: t, esAhora: !!tt.esAhora,
+      efectivo, cuentas, mp, enCuentas,
+      teDeben, debes, tenes, debesTotal,
+      posicion: r2(tenes + teDeben - debesTotal),
+      completa: !faltan.length, faltan,
+    };
+  }
+
+  private async cuentasAl(hasta: { t: string; dia: string }) {
+    const cs = filas(await this.db.execute(sql`
+      select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa order by es_mercado_pago desc, nombre`));
+    return Promise.all(cs.map(async (c) => {
+      const [base] = filas(await this.db.execute(sql`
+        select id, fecha, (fecha at time zone ${ZONA})::date::text as dia, saldo, al_cierre as "alCierre" from cuenta_saldos
+         where cuenta_propia_id = ${c.id} and anulado_en is null and fecha < ${hasta.t}::timestamptz
+         order by fecha desc, id desc limit 1`));
+      const mov = base ? await this.movimientosDesde(c.id, c.nombre, c.detalle, c.esMp, new Date(base.fecha), !!base.alCierre, hasta) : null;
+      return {
+        id: c.id, nombre: c.nombre, detalle: c.detalle, esMercadoPago: !!c.esMp,
+        base: base ? { id: base.id, fecha: base.fecha, dia: base.dia, saldo: r2(N(base.saldo)), alCierre: !!base.alCierre } : null,
+        entro: mov?.entro ?? 0, salio: mov?.salio ?? 0,
+        estimado: base && mov ? estimarSaldo(N(base.saldo), mov.entro, mov.salio) : null,
+      };
+    }));
+  }
+
+  /** Lo cobrado con Mercado Pago hasta ese momento que se liberaba después (desde que se bajan los cobros). */
+  private async mercadoPagoAl(hasta: { t: string; dia: string }) {
+    const [cta] = filas(await this.db.execute(sql`select id from cuentas_propias where es_mercado_pago and activa limit 1`));
+    const [a] = filas(await this.db.execute(sql`
+      select coalesce(sum(neto), 0) as s, count(*)::int as n from mp_movimientos
+       where estado = 'approved' and fecha < ${hasta.t}::timestamptz and liberacion > ${hasta.t}::timestamptz`));
+    return { conectada: !!cta, sabe: hasta.dia >= ARRANQUE_MP, aLiberar: r2(N(a?.s)), cobros: N(a?.n) };
+  }
+
+  private async teDebenAl(t: string) {
+    const [c] = filas(await this.db.execute(sql`
+      select coalesce(sum(greatest(0, v.total
+        - coalesce((select sum(ci.importe) from cobranza_imputaciones ci join cobranzas co on co.id = ci.cobranza_id
+                    where ci.venta_id = v.id and co.estado = 'confirmada' and co.fecha < ${t}::timestamptz), 0)
+        - coalesce((select sum(n.total) from ventas n where n.ref_venta_id = v.id and n.estado = 'confirmada'
+                    and n.condicion_pago = 'cuenta_corriente' and n.tipo::text like 'nota_credito%' and n.fecha < ${t}::timestamptz), 0))), 0) as saldo
+      from ventas v
+      where v.estado = 'confirmada' and v.condicion_pago = 'cuenta_corriente' and v.tipo::text not like 'nota_credito%'
+        and v.fecha < ${t}::timestamptz`));
+    return r2(N(c?.saldo));
+  }
+
+  private async debesAl(t: string) {
+    /*
+     * La vitrina de Proveedores (`edocGlobal`): los que proveen mercadería o
+     * tienen algún papel de compra confirmado. El saldo, con la fórmula de
+     * `movimientosCuenta`: papeles + gastos + ajustes − pagos, hasta ese momento.
+     */
+    const provs = filas(await this.db.execute(sql`
+      with prov as (
+        select p.id, p.nombre from proveedores p
+         where p.provee_mercaderia or exists (select 1 from comprobantes c where c.proveedor_id = p.id and c.estado = 'confirmado')
+      )
+      select p.id, p.nombre,
+        coalesce((select sum(case when c.tipo in ('factura', 'liquidacion', 'nota_debito') then c.total when c.tipo = 'nota_credito' then -c.total else 0 end)
+                    from comprobantes c where c.proveedor_id = p.id and c.estado = 'confirmado' and c.fecha < ${t}::timestamptz), 0)
+        + coalesce((select sum(g.total) from gastos g where g.proveedor_id = p.id and g.estado <> 'anulado' and g.fecha < ${t}::timestamptz), 0)
+        + coalesce((select sum(a.importe) from proveedor_ajustes a where a.proveedor_id = p.id and a.fecha < ${t}::timestamptz), 0)
+        - coalesce((select sum(pp.importe) from proveedor_pagos pp where pp.proveedor_id = p.id and pp.estado = 'activo' and pp.fecha < ${t}::timestamptz), 0) as saldo
+      from prov p`));
+    const conSaldo = provs.map((p) => ({ id: N(p.id), nombre: p.nombre, saldo: r2(N(p.saldo)) }));
+    const proveedores = r2(conSaldo.reduce((a, p) => a + Math.max(0, p.saldo), 0));
+    const aFavor = r2(conSaldo.reduce((a, p) => a + Math.max(0, -p.saldo), 0));
+    const deudores = conSaldo.filter((p) => p.saldo > 0.009).sort((a, b) => b.saldo - a.saldo).slice(0, 8).map((p) => ({ nombre: p.nombre, saldo: p.saldo }));
+    const ids = conSaldo.map((p) => p.id);
+    const lista = ids.length ? sql.join(ids.map((x) => sql`${x}`), sql`, `) : sql`0`;
+    /*
+     * Los gastos impagos que no están en esa vitrina, a esa fecha: lo que falta
+     * HOY (total − pagado) más lo que se les pagó DESPUÉS de ese momento. Se
+     * ancla en lo de hoy para que la foto de ahora dé lo mismo que la pantalla.
+     */
+    const [g] = filas(await this.db.execute(sql`
+      select coalesce(sum(x.falta), 0) as s, count(*) filter (where x.falta > 0.009)::int as n from (
+        select greatest(0, g.total - g.pagado
+          + coalesce((select sum(pi.importe) from proveedor_imputaciones pi join proveedor_pagos pp on pp.id = pi.pago_id
+                       where pi.gasto_id = g.id and pp.estado = 'activo' and pp.fecha >= ${t}::timestamptz), 0)) as falta
+          from gastos g
+         where g.estado <> 'anulado' and g.fecha < ${t}::timestamptz and (g.proveedor_id is null or g.proveedor_id not in (${lista}))) x`));
+    /* Los echeqs a terceros que a esa fecha estaban hechos y todavía no se habían debitado (se debitan el día de cobro). */
+    const [e] = filas(await this.db.execute(sql`
+      select coalesce(sum(importe), 0) as total, count(*)::int as n from proveedor_echeqs
+       where proveedor_id is null and coalesce(fecha_emision, creado_en) < ${t}::timestamptz
+         and (estado in ('emitido', 'entregado') or (estado = 'cobrado' and fecha_venc >= ${t}::timestamptz))`));
+    return {
+      proveedores, aFavor, deudores,
+      gastosSinVitrina: r2(N(g?.s)), gastosSinVitrinaN: N(g?.n),
+      echeqsTerceros: { total: r2(N(e?.total)), cantidad: N(e?.n) },
+    };
+  }
+
   /* ------------------------------ El efectivo ------------------------------ */
 
   private async efectivo() {
@@ -149,26 +317,41 @@ export class PlataService {
 
   /* --------------------------- Las cuentas propias --------------------------- */
 
-  /** Lo que el ERP sabe que entró y salió de una cuenta DESPUÉS de un instante. */
-  private async movimientosDesde(cuentaId: number, nombre: string, detalle: string, esMp: boolean, instante: Date) {
+  /**
+   * Lo que el ERP sabe que entró y salió de una cuenta DESPUÉS de un saldo
+   * cargado y hasta un momento (por defecto, ahora).
+   *   · Un pago cuenta después del saldo si es de un día posterior, o del mismo
+   *     día y se cargó después. Si el saldo es AL CIERRE de su día (0252), todo
+   *     lo de ese día ya está adentro: cuenta solo lo de los días siguientes.
+   *   · `hasta` (para la foto del cierre de un mes): el instante del final y su
+   *     día; los pagos van por día (el de un día ya cerrado está en su saldo).
+   */
+  private async movimientosDesde(
+    cuentaId: number, nombre: string, detalle: string, esMp: boolean, instante: Date,
+    alCierre = false, hasta?: { t: string; dia: string },
+  ) {
     const iso = instante.toISOString();
-    /* Un pago cuenta después del saldo si es de un día posterior, o del mismo día y se cargó después. */
+    const despues = alCierre
+      ? sql`(fecha at time zone ${ZONA})::date > (${iso}::timestamptz at time zone ${ZONA})::date`
+      : sql`((fecha at time zone ${ZONA})::date > (${iso}::timestamptz at time zone ${ZONA})::date
+              or ((fecha at time zone ${ZONA})::date = (${iso}::timestamptz at time zone ${ZONA})::date and creado_en > ${iso}::timestamptz))`;
+    const hastaDia = hasta ? sql`and (fecha at time zone ${ZONA})::date <= ${hasta.dia}::date` : sql``;
     const [sal] = filas(await this.db.execute(sql`
       with f as (${PAGOS})
       select coalesce(sum(importe), 0) as s, count(*)::int as n from f
-       where cuenta_id = ${cuentaId} and medio = 'transferencia' and cambio_por is null
-         and ((fecha at time zone ${ZONA})::date > (${iso}::timestamptz at time zone ${ZONA})::date
-              or ((fecha at time zone ${ZONA})::date = (${iso}::timestamptz at time zone ${ZONA})::date and creado_en > ${iso}::timestamptz))`));
+       where cuenta_id = ${cuentaId} and medio = 'transferencia' and cambio_por is null and ${despues} ${hastaDia}`));
     /* El efectivo del Cash Flow que alguien transfirió a esta cuenta («Cambio a mi cuenta»): por el nombre escrito. */
     const [cambio] = filas(await this.db.execute(sql`
       select coalesce(sum(importe), 0) as s from cashflow_movimientos
        where anulado_en is null and tipo = 'egreso' and fecha > ${iso}::timestamptz and coalesce(cambio_cuenta, '') <> ''
+         ${hasta ? sql`and fecha < ${hasta.t}::timestamptz` : sql``}
          and (lower(trim(cambio_cuenta)) = lower(${nombre}) or (${detalle} <> '' and lower(trim(cambio_cuenta)) = lower(${detalle})))`));
     let cobrado = 0;
     if (esMp) {
       const [c] = filas(await this.db.execute(sql`
         select coalesce(sum(neto), 0) as s from mp_movimientos
-         where estado = 'approved' and coalesce(liberacion, fecha) > ${iso}::timestamptz and coalesce(liberacion, fecha) <= now()`));
+         where estado = 'approved' and coalesce(liberacion, fecha) > ${iso}::timestamptz
+           and coalesce(liberacion, fecha) <= ${hasta ? sql`${hasta.t}::timestamptz` : sql`now()`}`));
       cobrado = N(c?.s);
     }
     return { entro: r2(cobrado + N(cambio?.s)), cobradoMp: r2(cobrado), cambioEfectivo: r2(N(cambio?.s)), salio: r2(N(sal?.s)), pagos: N(sal?.n) };
@@ -179,12 +362,12 @@ export class PlataService {
       select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa order by es_mercado_pago desc, nombre`));
     return Promise.all(cs.map(async (c) => {
       const hist = filas(await this.db.execute(sql`
-        select s.id, s.fecha, s.saldo, s.estimado, s.diferencia, s.nota, coalesce(u.nombre, '') as quien
+        select s.id, s.fecha, s.saldo, s.estimado, s.diferencia, s.nota, s.al_cierre as "alCierre", coalesce(u.nombre, '') as quien
           from cuenta_saldos s left join usuarios u on u.id = s.usuario_id
          where s.cuenta_propia_id = ${c.id} and s.anulado_en is null order by s.fecha desc, s.id desc limit 8`))
-        .map((x) => ({ id: x.id, fecha: x.fecha, saldo: r2(N(x.saldo)), estimado: x.estimado == null ? null : r2(N(x.estimado)), diferencia: x.diferencia == null ? null : r2(N(x.diferencia)), nota: x.nota, quien: x.quien }));
+        .map((x) => ({ id: x.id, fecha: x.fecha, saldo: r2(N(x.saldo)), estimado: x.estimado == null ? null : r2(N(x.estimado)), diferencia: x.diferencia == null ? null : r2(N(x.diferencia)), nota: x.nota, alCierre: !!x.alCierre, quien: x.quien }));
       const ultimo = hist[0] ?? null;
-      const desdeUltimo = ultimo ? await this.movimientosDesde(c.id, c.nombre, c.detalle, c.esMp, new Date(ultimo.fecha)) : null;
+      const desdeUltimo = ultimo ? await this.movimientosDesde(c.id, c.nombre, c.detalle, c.esMp, new Date(ultimo.fecha), ultimo.alCierre) : null;
       return {
         id: c.id, nombre: c.nombre, detalle: c.detalle, esMercadoPago: !!c.esMp,
         ultimo, desdeUltimo,
@@ -535,19 +718,40 @@ export class PlataService {
         await tx.execute(sql`update cuentas_propias set es_mercado_pago = false where id = ${c.id}`);
         esMp = false;
       }
+      /*
+       * AL CIERRE DE UN DÍA PASADO (0252): queda en el último instante de ese
+       * día. Se compara contra el saldo anterior a ese día, con lo que el ERP
+       * sabe hasta el cierre del día; los saldos que ya estaban cargados
+       * después conservan lo que calculaban cuando se cargaron.
+       */
+      let cierre: { fecha: string; t: string; dia: string } | null = null;
+      if (dto.dia != null) {
+        if (!esDia(dto.dia)) throw new BadRequestException('El día va como AAAA-MM-DD.');
+        if (dto.dia >= hoyAr()) throw new BadRequestException('Al cierre de un día ya pasado: el saldo de hoy se carga sin día.');
+        const [b] = filas(await tx.execute(sql`
+          select ((${dto.dia}::date + 1)::timestamp at time zone ${ZONA}) as t,
+                 ((${dto.dia}::date + 1)::timestamp at time zone ${ZONA}) - interval '1 millisecond' as fecha`));
+        cierre = { fecha: new Date(b.fecha).toISOString(), t: new Date(b.t).toISOString(), dia: dto.dia };
+        const [ya] = filas(await tx.execute(sql`
+          select id from cuenta_saldos where cuenta_propia_id = ${c.id} and anulado_en is null and al_cierre and fecha = ${cierre.fecha}::timestamptz`));
+        if (ya) throw new BadRequestException('Ya cargaste el saldo de esta cuenta al cierre de ese día: si está mal, anulalo y cargalo de nuevo.');
+      }
       const [prev] = filas(await tx.execute(sql`
-        select fecha, saldo from cuenta_saldos where cuenta_propia_id = ${c.id} and anulado_en is null order by fecha desc, id desc limit 1`));
+        select fecha, saldo, al_cierre as "alCierre" from cuenta_saldos
+         where cuenta_propia_id = ${c.id} and anulado_en is null ${cierre ? sql`and fecha < ${cierre.fecha}::timestamptz` : sql``}
+         order by fecha desc, id desc limit 1`));
       let estimado: number | null = null;
       if (prev) {
-        const m = await this.movimientosDesde(c.id, c.nombre, c.detalle, esMp, new Date(prev.fecha));
+        const m = await this.movimientosDesde(c.id, c.nombre, c.detalle, esMp, new Date(prev.fecha), !!prev.alCierre, cierre ? { t: cierre.t, dia: cierre.dia } : undefined);
         estimado = estimarSaldo(N(prev.saldo), m.entro, m.salio);
       }
       const diferencia = estimado == null ? null : r2(saldo - estimado);
       const [s] = filas(await tx.execute(sql`
-        insert into cuenta_saldos (cuenta_propia_id, saldo, estimado, diferencia, nota, usuario_id)
-        values (${c.id}, ${saldo}, ${estimado}, ${diferencia}, ${String(dto.nota ?? '').trim().slice(0, 300)}, ${usuarioId})
+        insert into cuenta_saldos (cuenta_propia_id, saldo, estimado, diferencia, nota, usuario_id, fecha, al_cierre)
+        values (${c.id}, ${saldo}, ${estimado}, ${diferencia}, ${String(dto.nota ?? '').trim().slice(0, 300)}, ${usuarioId},
+                ${cierre ? sql`${cierre.fecha}::timestamptz` : sql`now()`}, ${!!cierre})
         returning id, fecha`));
-      return { ok: true, id: s.id, fecha: s.fecha, saldo, estimado, diferencia };
+      return { ok: true, id: s.id, fecha: s.fecha, saldo, estimado, diferencia, alCierre: !!cierre };
     });
   }
 
@@ -568,6 +772,9 @@ export class PlataController {
   constructor(private readonly svc: PlataService) {}
 
   @Get() ver(@Query('desde') desde?: string, @Query('hasta') hasta?: string) { return this.svc.ver({ desde, hasta }); }
+
+  /** ¿Cómo terminé el mes? `?mes=AAAA-MM`. */
+  @Get('mes') mes(@Query('mes') mes?: string) { return this.svc.verMes(String(mes ?? '')); }
 
   @Post('saldos') cargar(@Body() dto: SaldoCuentaDto, @Auth() s: Sesion) { return this.svc.cargarSaldo(dto, s?.usuarioId ?? null); }
 

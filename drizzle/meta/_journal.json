@@ -1765,6 +1765,13 @@
       "when": 1797379200000,
       "tag": "0251_unificar_costa_oliva",
       "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "7",
+      "when": 1797465600000,
+      "tag": "0252_saldo_al_cierre",
+      "breakpoints": true
     }
   ]
 }

@@ -3622,6 +3622,12 @@ export const cuentaSaldos = pgTable('cuenta_saldos', {
   anuladoEn: timestamp('anulado_en', { withTimezone: true }),
   anuladoPor: integer('anulado_por').references(() => usuarios.id, { onDelete: 'set null' }),
   anuladoMotivo: text('anulado_motivo').notNull().default(''),
+  /**
+   * El saldo AL CIERRE DE UN DÍA (0252), cargado mirando el resumen para cerrar
+   * un mes pasado: `fecha` es el último instante de ese día y todo lo pagado o
+   * cobrado ese día ya está adentro, se haya cargado cuando sea.
+   */
+  alCierre: boolean('al_cierre').notNull().default(false),
 });
 
 export const proveedorPagos = pgTable('proveedor_pagos', {
