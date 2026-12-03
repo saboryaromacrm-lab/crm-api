@@ -45,6 +45,7 @@ import { AnotacionesModule } from './anotaciones/anotaciones.module';
 import { AManoModule } from './ventas/a-mano.module';
 import { VistaProfesionalModule } from './gerencia/vista-profesional.module';
 import { PlataModule } from './gerencia/plata.module';
+import { ComprasGerenciaModule } from './gerencia/compras.module';
 import { CashflowModule } from './cashflow/cashflow.module';
 import { ResultadosModule } from './resultados/resultados.module';
 import { IndicadoresModule } from './indicadores/indicadores.module';
@@ -75,6 +76,7 @@ import { MercadoPagoModule } from './mercadopago/mercadopago.module';
     AManoModule,
     VistaProfesionalModule,
     PlataModule,
+    ComprasGerenciaModule,
     IngredientesModule,
     InventarioModule,
     ComprobantesModule,

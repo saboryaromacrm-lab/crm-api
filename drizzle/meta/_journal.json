@@ -1772,6 +1772,13 @@
       "when": 1797465600000,
       "tag": "0252_saldo_al_cierre",
       "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "7",
+      "when": 1797552000000,
+      "tag": "0253_gerencia_compras",
+      "breakpoints": true
     }
   ]
 }
