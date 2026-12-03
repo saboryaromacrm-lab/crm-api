@@ -443,7 +443,11 @@ export class TiendaService {
      * descartaba toda oferta con listas, aunque fuera justo la de la opción.
      */
     const ofertasWeb = ofertasActivas
-      .filter((o: any) => o.tipo !== 'combo' && o.tipo !== 'ticket' && ofertaVigente(o, suc?.id ?? null))
+      /* Las que exigen medio de pago («solo en efectivo», 3/12/2026) son de la
+       * caja: el sitio no sabe con qué va a pagar el cliente hasta que el pedido
+       * se cobra, y mostrarle un precio que después no vale sería mentirle. El
+       * descuento por medio en el sitio son los cupones (0190). */
+      .filter((o: any) => o.tipo !== 'combo' && o.tipo !== 'ticket' && !String(o.mediosPago ?? '').trim() && ofertaVigente(o, suc?.id ?? null))
       .map((o: any) => ({ ...o, listasSet: new Set(String(o.listas ?? '').split(',').map((x: string) => Number(x.trim())).filter(Boolean)) }));
 
     /** Minorista (0185): los avisos de las promos de hoy y el cartel de envío gratis por barrio. */

@@ -26,6 +26,7 @@ import { costosFormato, escalaPaquete, formatoDeCosto } from '../inventario/pric
 import {
   ofertaAlcances, ofertaComponentes, ofertaStockInicial, ofertas, presentaciones, productoProveedores, productos, stock, usuarios, ventaItems,
 } from '../db/schema';
+import { normalizarMedios } from '../ventas/medios-descuento';
 import { MARGEN_AL_EMPEZAR_MS, alcanzaProducto, cubreSucursal, estadoOferta, inicioOferta, productosParaAlcance } from './alcance';
 /** El reloj de las fotos: las programadas se fotografían en la primera vuelta después de arrancar. */
 const CADA_MS_FOTO = 10 * 60_000;
@@ -335,7 +336,9 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
       hasta: dto.hasta ? new Date(dto.hasta) : null,
       dias: (dto.dias ?? '').trim(),
       sucursales: (dto.sucursales ?? '').trim(),
-      mediosPago: dto.tipo === 'ticket' ? (dto.mediosPago ?? '').trim() : '',
+      /* Con qué se paga (3/12/2026: cualquier mecánica, no solo la de ticket).
+       * '' = cualquier medio. Sin repetidos, solo medios conocidos y en el orden de la caja. */
+      mediosPago: normalizarMedios((dto.mediosPago ?? '').split(',')).join(','),
       listas: this.idsCsv(dto.listas),
       incluyeFraccionados: dto.incluyeFraccionados ?? false,
       activa: dto.activa ?? true,
@@ -432,13 +435,18 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
     return { ok: true, desactivada: false };
   }
 
-  /** Para validar al confirmar: las ofertas de ticket con medio de pago exigido. */
-  async ticketConMedios(ids: number[]) {
+  /**
+   * Para validar al confirmar: las ofertas del ticket que exigen medio de pago
+   * (la de ticket y, desde 3/12/2026, cualquier mecánica), con sus medios ya leídos.
+   */
+  async conMedios(ids: number[]) {
     if (!ids.length) return [];
     // Solo las del ticket que se está cobrando: traer la tabla entera para
     // descartarla en memoria era gratis con diez promos y no lo es con mil.
     const suyas = await this.db.select().from(ofertas).where(inArray(ofertas.id, ids));
-    return suyas.filter((o) => o.tipo === 'ticket' && o.mediosPago.trim() !== '');
+    return suyas
+      .map((o) => ({ id: o.id, nombre: o.nombre, tipo: o.tipo, medios: normalizarMedios(o.mediosPago.split(',')) }))
+      .filter((o) => o.medios.length > 0);
   }
 }
 

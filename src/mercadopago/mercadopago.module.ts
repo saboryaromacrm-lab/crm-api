@@ -316,6 +316,9 @@ export class MercadoPagoService implements OnModuleInit, OnModuleDestroy {
      * entre ellos, se rechaza ACÁ — después de que el cliente pagó, la venta no
      * cerraría y la plata quedaría cobrada. */
     await this.ventas.validarMediosMayorista(venta.items as any[], 'contado', [...otros, { medio: 'qr', importe: montoQr }]);
+    /* Lo mismo con las ofertas, cupones y descuentos que exigen un medio
+     * («solo en efectivo», 3/12/2026): antes de cobrar, no después. */
+    await this.ventas.validarMediosAntesDelQr(venta.items as any[], [...otros, { medio: 'qr', importe: montoQr }]);
     /* Los medios que exigen factura, también ANTES de mandar el monto (5/10/2026):
      * si el QR de Mercado Pago (u otro medio del cobro) obliga a facturar y se
      * pidió ticket, la venta no cerraría después de que el cliente pagó. */
