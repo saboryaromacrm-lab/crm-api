@@ -19,13 +19,16 @@
  * (If-None-Match) y no cambió, la respuesta es un 304 vacío.
  */
 import { Controller, Get, Inject, Injectable, Module, Req, Res } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNotNull } from 'drizzle-orm';
 import { Publico } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
-import { marcas, stock, sucursales, webImagenes } from '../db/schema';
+import { marcas, presentaciones, stock, sucursales, vencimientos, webImagenes } from '../db/schema';
 import { InventarioModule } from '../inventario/inventario.module';
 import { InventarioService } from '../inventario/inventario.service';
 import { ListasModule, ListasService } from '../listas/listas.module';
+import { productosParaAlcance } from '../ofertas/alcance';
+import { OfertasModule, OfertasService } from '../ofertas/ofertas.module';
+import { armarOfertasExternas } from './ofertas';
 import { rutaImagen } from '../web/ruta-imagen';
 
 const VIGENCIA_MS = 60_000;
@@ -171,9 +174,66 @@ export class CatalogoExternoService {
   }
 }
 
+/**
+ * Las ofertas vigentes (ver `./ofertas.ts`). Van APARTE del catálogo: así su
+ * ETag no cambia cada vez que arranca o vence una oferta y la app que copia el
+ * catálogo no reprocesa 2.000 productos por eso. También 60 segundos en memoria.
+ */
+@Injectable()
+export class OfertasExternasService {
+  private cache: { hasta: number; texto: string } | null = null;
+  private enCurso: Promise<void> | null = null;
+
+  constructor(
+    @Inject(DRIZZLE) private readonly db: Database,
+    private readonly ofertas: OfertasService,
+  ) {}
+
+  async json(): Promise<string> {
+    if (!this.cache || this.cache.hasta <= Date.now()) {
+      if (!this.enCurso) {
+        this.enCurso = this.armar()
+          .then((texto) => { this.cache = { hasta: Date.now() + VIGENCIA_MS, texto }; })
+          .finally(() => { this.enCurso = null; });
+      }
+      await this.enCurso;
+    }
+    return this.cache!.texto;
+  }
+
+  private async armar() {
+    const [os, prods, pres, venc] = await Promise.all([
+      this.ofertas.activas(),
+      productosParaAlcance(this.db),
+      this.db.select({ id: presentaciones.id, productoId: presentaciones.productoId }).from(presentaciones),
+      this.db.select({
+        ofertaId: vencimientos.ofertaId, productoId: vencimientos.productoId, presentacionId: vencimientos.presentacionId,
+        sucursalId: vencimientos.sucursalId, fechaVencimiento: vencimientos.fechaVencimiento,
+        cantidad: vencimientos.cantidad, procesado: vencimientos.procesado,
+      }).from(vencimientos).where(and(isNotNull(vencimientos.ofertaId), eq(vencimientos.procesado, false))),
+    ]);
+    const ahora = new Date();
+    const lista = armarOfertasExternas(os, prods, pres, venc, ahora);
+    return JSON.stringify({ generado: ahora.toISOString(), cantidad: lista.length, ofertas: lista });
+  }
+}
+
 @Controller('catalogo-externo')
 export class CatalogoExternoController {
-  constructor(private readonly svc: CatalogoExternoService) {}
+  constructor(private readonly svc: CatalogoExternoService, private readonly ofertas: OfertasExternasService) {}
+
+  /**
+   * Las ofertas vigentes con sus productos (sin combos ni las de ticket).
+   * Va ANTES que cualquier ruta con parámetro para que «ofertas» no se lea como uno.
+   */
+  @Get('ofertas')
+  @Publico()
+  async ofertasVigentes(@Res() res: any) {
+    const texto = await this.ofertas.json();
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    if (!res.getHeader('Access-Control-Allow-Origin')) res.setHeader('Access-Control-Allow-Origin', '*');
+    res.type('application/json').send(texto);
+  }
 
   /** Todo el catálogo. Las imágenes subidas vuelven como URL completa de esta misma API. */
   @Get()
@@ -191,8 +251,8 @@ export class CatalogoExternoController {
 }
 
 @Module({
-  imports: [InventarioModule, ListasModule],
+  imports: [InventarioModule, ListasModule, OfertasModule],
   controllers: [CatalogoExternoController],
-  providers: [CatalogoExternoService],
+  providers: [CatalogoExternoService, OfertasExternasService],
 })
 export class CatalogoExternoModule {}
