@@ -21,10 +21,15 @@ import { asc, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { exigirNoExclusivoCoffit } from '../productos/exclusivoCoffit';
 import { Auth, Permiso, Sesion } from '../auth/auth.decoradores';
-import { ofertaAlcances, ofertaComponentes, ofertaStockInicial, ofertas, stock, usuarios, ventaItems } from '../db/schema';
+import { tienePermiso } from '../auth/auth.guard';
+import { costosFormato, escalaPaquete, formatoDeCosto } from '../inventario/pricing';
+import {
+  ofertaAlcances, ofertaComponentes, ofertaStockInicial, ofertas, presentaciones, productoProveedores, productos, stock, usuarios, ventaItems,
+} from '../db/schema';
 import { MARGEN_AL_EMPEZAR_MS, alcanzaProducto, cubreSucursal, estadoOferta, inicioOferta, productosParaAlcance } from './alcance';
 /** El reloj de las fotos: las programadas se fotografían en la primera vuelta después de arrancar. */
 const CADA_MS_FOTO = 10 * 60_000;
+const r4 = (n: number) => Math.round(n * 1e4) / 1e4;
 
 export const TIPOS_OFERTA = [
   'porcentaje', 'precio_fijo', 'nxm', 'segunda_unidad', 'pack', 'combo', 'ticket',
@@ -130,6 +135,58 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy() {
     if (this.reloj) clearInterval(this.reloj);
+  }
+
+  /**
+   * EL COSTO REAL DE CADA ARTÍCULO, para medir qué le hace una oferta a la
+   * rentabilidad (3/12/2026, pedido del dueño: «al aplicar un descuento que me
+   * salga la rentabilidad real con dicho descuento»).
+   *
+   * Es el MISMO costo que se congela en el renglón al vender (0072) y con el
+   * que Métricas mide el margen: el neto real, con la parte sin factura entera;
+   * el paquete fraccionado, el del kilo por su tamaño y la merma. Clave = la del
+   * catálogo del POS (`p<producto>` el entero o suelto, `s<paquete>` el paquete).
+   *
+   * `margen30` es el margen real de lo vendido en los últimos 30 días con ventas (venta
+   * sin IVA contra el costo congelado; las NC restan): lo que la oferta de % al
+   * ticket le come a un ticket cualquiera.
+   */
+  async costos() {
+    const [prods, provs, press, margen] = await Promise.all([
+      this.db.select().from(productos).where(sql`${productos.estado} <> 'archivado'`),
+      this.db.select().from(productoProveedores),
+      this.db.select({ id: presentaciones.id, productoId: presentaciones.productoId, tamKg: presentaciones.tamKg }).from(presentaciones),
+      this.db.execute(sql`
+        select coalesce(sum(vi.subtotal * x.s) filter (where vi.costo_unitario is not null), 0)::float8 as venta,
+               coalesce(sum(vi.cantidad * vi.costo_unitario * x.s), 0)::float8 as costo
+          from venta_items vi
+          join ventas v on v.id = vi.venta_id
+          cross join lateral (select case when v.tipo::text like 'nota_credito%' then -1 else 1 end as s) x
+         where v.estado in ('confirmada', 'pendiente_cae') and v.fecha >= (select max(fecha) from ventas where estado = 'confirmada') - interval '30 days'`),
+    ]);
+    const provsDe = new Map<number, (typeof provs)[number][]>();
+    for (const f of provs) {
+      const arr = provsDe.get(f.productoId);
+      if (arr) arr.push(f); else provsDe.set(f.productoId, [f]);
+    }
+    const costoDe = new Map<number, { costo: number; merma: number }>();
+    const costos: Record<string, number> = {};
+    for (const p of prods) {
+      const costo = costosFormato(formatoDeCosto(p, provsDe.get(p.id) ?? []) as any, p.iva).costoNetoUnitario;
+      if (!(costo > 0)) continue;   // sin costo cargado no hay rentabilidad que medir
+      costoDe.set(p.id, { costo, merma: Number(p.merma) || 0 });
+      costos[`p${p.id}`] = r4(costo);
+    }
+    for (const pr of press) {
+      const c = costoDe.get(pr.productoId);
+      if (c) costos[`s${pr.id}`] = r4(c.costo * escalaPaquete(pr.tamKg, c.merma));
+    }
+    const m = (margen.rows as any[])[0] ?? {};
+    const venta = Number(m.venta) || 0;
+    return {
+      costos,
+      margen30: venta > 0 ? Math.round(((venta - (Number(m.costo) || 0)) / venta) * 10000) / 100 : null,
+    };
   }
 
   /**
@@ -400,6 +457,17 @@ export class OfertasController {
 
   /** Cuánto se usó cada oferta (19/11/2026): solo quien administra ofertas. Antes de `:id`. */
   @Get('uso') @Permiso('ventas.ofertas', 'ofertas') uso() { return this.svc.uso(); }
+
+  /**
+   * El costo real de cada artículo, para la rentabilidad de la vista previa.
+   * El costo es el dato más sensible: además de administrar ofertas, hay que
+   * poder ver costos (como en la rentabilidad de Ventas); si no, no viaja.
+   */
+  @Get('costos') @Permiso('ventas.ofertas', 'ofertas')
+  costos(@Auth() sesion: Sesion) {
+    if (!tienePermiso(sesion?.permisos ?? [], ['precios', 'compras.productos'])) return { ocultos: true, costos: {}, margen30: null };
+    return this.svc.costos();
+  }
 
   @Post() @Permiso('ventas.ofertas', 'ofertas')
   crear(@Body() dto: UpsertOfertaDto, @Auth() sesion: Sesion) { return this.svc.crear(dto, sesion.usuarioId); }
