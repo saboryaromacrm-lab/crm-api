@@ -73,6 +73,17 @@ test('días, sucursales y listas', () => {
   assert.deepEqual(o.listas, [3]);
 });
 
+test('medios de pago: solo efectivo, con su texto; sin medios, cualquiera', () => {
+  const [o, t] = armarOfertasExternas([
+    of({ id: 1, mediosPago: 'efectivo', alcances: [{ tipo: 'producto', refId: 1 }] }),
+    of({ id: 2, mediosPago: 'transferencia,efectivo,raro', alcances: [{ tipo: 'producto', refId: 2 }] }),
+  ], prods, pres, [], ahora);
+  assert.deepEqual([o.mediosPago, o.medios], [['efectivo'], 'efectivo']);
+  assert.deepEqual([t.mediosPago, t.medios], [['efectivo', 'transferencia'], 'efectivo o transferencia']);
+  const [c] = armarOfertasExternas([of({ alcances: [{ tipo: 'producto', refId: 1 }] })], prods, pres, [], ahora);
+  assert.deepEqual([c.mediosPago, c.medios], [[], '']);
+});
+
 test('vencimiento: sus registros sin procesar, el que vence antes primero', () => {
   const venc = [
     { ofertaId: 9, productoId: 2, presentacionId: null, sucursalId: 5, fechaVencimiento: '2026-12-20', cantidad: 4, procesado: false },

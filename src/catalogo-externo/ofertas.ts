@@ -13,12 +13,16 @@
  *   · Cada oferta dice a qué productos llega, uno por uno, con las MISMAS reglas
  *     que la caja (`alcanzaProducto`): un paquete fraccionado va con su
  *     `presentacionId`.
+ *   · Las que valen solo con ciertos MEDIOS DE PAGO («solo en efectivo», en
+ *     cualquier mecánica desde el 3/12/2026) lo dicen: `mediosPago` y el texto
+ *     para el cartel (`medios`: «efectivo o transferencia»). Vacío = cualquiera.
  *   · Las de VENCIMIENTO (`porVencer`) suman sus registros de Almacén ›
  *     Vencimientos sin procesar: qué vence, cuándo, en qué sucursal y cuántas.
  *
  * Todo lo de acá es puro (sin base): se prueba con números hechos a mano.
  */
 import { alcanzaProducto, estadoOferta, type ProductoAlcance } from '../ofertas/alcance';
+import { mediosLegibles, normalizarMedios } from '../ventas/medios-descuento';
 
 /** Mismo cartel que el panel de Ofertas y la tienda (`describirOferta`). */
 export function cartelOferta(o: any): string {
@@ -41,6 +45,8 @@ export function valeHoy(dias: unknown, ahora: Date): boolean {
 const ids = (csv: unknown) => String(csv ?? '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);
 const iso = (d: unknown) => (d ? new Date(d as any).toISOString() : null);
 const fecha = (d: unknown) => (d instanceof Date ? d.toISOString().slice(0, 10) : String(d ?? '').slice(0, 10));
+
+const mediosDeOferta = (o: any) => normalizarMedios(String(o.mediosPago ?? '').split(','));
 
 export const TIPOS_FUERA = ['combo', 'ticket'];
 
@@ -99,6 +105,9 @@ export function armarOfertasExternas(
         sucursales: ids(o.sucursales),
         /** Ids de lista de precios; vacío = todas. */
         listas: ids(o.listas),
+        /** Medios con que hay que pagar lo que está en oferta; vacío = cualquiera. */
+        mediosPago: mediosDeOferta(o),
+        medios: mediosLegibles(mediosDeOferta(o)),
         porVencer: !!o.porVencer,
         productos: alcanzados,
         vencimientos: venc,
