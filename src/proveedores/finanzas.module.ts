@@ -1426,6 +1426,11 @@ export class FinanzasProveedorService {
       this.pendientesConCuenta(proveedorId),
     ]);
 
+    /* Lo que a Coffit le queda de cada factura impaga (4/12/2026): al pagarla se
+     * puede elegir que esa parte la transfiera Coffit. */
+    const coffitPendiente = await this.pagos.parteCoffitPendiente(
+      this.db, docsPendientes.filter((doc: any) => doc.tipo === 'comprobante').map((doc: any) => doc.docId),
+    );
     const formasPorPago = new Map<number, any[]>();
     for (const f of formasTodas) {
       const arr = formasPorPago.get(f.pagoId) ?? [];
@@ -1685,7 +1690,9 @@ export class FinanzasProveedorService {
       deudaDesde,
       totales,
       pagosSinAplicar,
-      docsPendientes,
+      docsPendientes: docsPendientes.map((doc: any) => (doc.tipo === 'comprobante'
+        ? { ...doc, coffit: money(Math.min(doc.saldo, coffitPendiente.get(doc.docId) ?? 0)) }
+        : doc)),
       compromisos: compromisos.map((k) => this.mapCompromiso(this.conCuenta(k, pend))).filter((k) => k.falta > EPS),
       echeqs: echeqs.filas,
       cuentas,

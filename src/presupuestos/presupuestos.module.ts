@@ -118,7 +118,20 @@ class CancelarDto {
 }
 class ConfirmarDto {
   @IsOptional() @IsInt() usuarioId?: number;
+  /** Paquetes de granel que salen de los ya envasados («producto:paquete»); el resto, del madre. */
+  @IsOptional() @IsArray() @IsString({ each: true }) @MaxLength(40, { each: true }) envasados?: string[];
 }
+
+/**
+ * DE DÓNDE SALEN LOS PAQUETES DE GRANEL (4/12/2026, pedido del dueño): del
+ * producto madre por defecto —se fraccionan al armar—, salvo los que se
+ * eligieron «de los envasados». La elección vive solo hasta confirmar: ahí
+ * queda escrita en lo que se reserva (`porArmar`).
+ */
+const conOrigen = <T extends { productoId: number; presentacionId: number | null }>(items: T[], envasados: string[] = []) => {
+  const elegidos = new Set(envasados);
+  return items.map((it) => ({ ...it, desdeEnvasados: elegidos.has(`${it.productoId}:${it.presentacionId}`) }));
+};
 class DelegarDto {
   @IsOptional() @IsInt() vendedorId?: number | null;
 }
@@ -357,7 +370,7 @@ export class PresupuestosService {
    * stock (disponible → comprometido) para que la caja no venda la mercadería
    * que el vendedor está apartando. Vencido no se confirma: se re-cotiza.
    */
-  async confirmar(id: number, usuarioId?: number, opciones: OpcionesPresupuesto = {}) {
+  async confirmar(id: number, usuarioId?: number, opciones: OpcionesPresupuesto = {}, envasados?: string[]) {
     return this.db.transaction(async (tx) => {
       const [p] = await tx.select().from(presupuestos).where(eq(presupuestos.id, id)).limit(1);
       if (!p) throw new NotFoundException('Presupuesto inexistente.');
@@ -376,10 +389,10 @@ export class PresupuestosService {
         .returning({ id: presupuestos.id });
       if (!gano.length) throw new BadRequestException('El presupuesto cambió de estado — actualizá la pantalla.');
       if (reservar) {
-        const items = await tx.select().from(presupuestoItems).where(eq(presupuestoItems.presupuestoId, id));
-        /* LO QUE FALTA ARMAR SE RESERVA COMO GRANEL (0206, pedido del dueño): los
-         * paquetes que no están armados no se fraccionan acá —se fraccionan al
-         * cargar lo armado, por lo que se armó de verdad—; se aparta su granel. */
+        const items = conOrigen(await tx.select().from(presupuestoItems).where(eq(presupuestoItems.presupuestoId, id)), envasados);
+        /* LO QUE SALE DEL GRANEL SE RESERVA COMO GRANEL (0206, pedido del dueño):
+         * esos paquetes no se fraccionan acá —se fraccionan al cargar lo armado,
+         * por lo que se armó de verdad—; se aparta su granel. */
         const porArmar = await this.inv.paquetesPorArmar(tx, p.sucursalId, items);
         for (const [itemId, n] of porArmar) {
           await tx.update(presupuestoItems).set({ porArmar: n }).where(eq(presupuestoItems.id, itemId));
@@ -462,14 +475,15 @@ export class PresupuestosService {
    * La orden con sus renglones Y el stock disponible de cada uno en la
    * sucursal del pedido: el faltante se ve ANTES de aceptar, no al confirmar.
    */
-  async orden(id: number) {
+  async orden(id: number, envasados?: string[]) {
     const p = await this.getRow(id);
-    const [items, st, cfgV] = await Promise.all([
+    const [filas, st, cfgV] = await Promise.all([
       this.db.select().from(presupuestoItems).where(eq(presupuestoItems.presupuestoId, id)),
       this.db.select().from(stock)
         .where(and(eq(stock.sucursalId, p.sucursalId), eq(stock.estado, 'disponible'))),
       this.cfg.get('ventas'),
     ]);
+    const items = conOrigen(filas, envasados);
     /* Sin control de stock (el propio del producto, 0129, o la llave de su tipo):
      * alcanza siempre, como en la caja. Se mira SIEMPRE: con las dos llaves
      * prendidas igual puede haber un producto marcado «no controlar». */
@@ -481,10 +495,10 @@ export class PresupuestosService {
     const disponibleDe = (it: any) => st
       .filter((s) => s.productoId === it.productoId && (s.presentacionId ?? null) === (it.presentacionId ?? null))
       .reduce((a, s) => a + s.cantidad, 0);
-    /* LO QUE SE VA A ARMAR CON EL GRANEL (3/10/2026): los paquetes que no están
-     * armados; al confirmar se aparta su granel y se fraccionan al cargar lo armado. Un paquete «alcanza» si lo que falta se
-     * cubre armándolo; el granel que se usa para eso ya no está para un renglón
-     * del mismo producto a granel (la bolsa cerrada). */
+    /* LO QUE SE VA A ARMAR CON EL GRANEL (3/10/2026; del madre por defecto,
+     * 4/12/2026): al confirmar se aparta su granel y se fraccionan al cargar lo
+     * armado. Un paquete «alcanza» si entre el granel y los envasados se cubre;
+     * la bolsa cerrada del mismo madre se aparta antes de armar paquetes. */
     const plan = await this.inv.planPaquetes(p.sucursalId, items);
     const planDe = new Map<string, any>(plan.renglones.map((r: any) => [`${r.productoId}:${r.presentacionId}`, r]));
     const kgUsadoDe = new Map<number, number>();
@@ -504,6 +518,11 @@ export class PresupuestosService {
       /** Lo que se va a armar con el granel al confirmar (vacío = nada). */
       fraccionar: plan.renglones.filter((r: any) => r.armar > 0)
         .map((r: any) => ({ nombre: r.nombre, tam: r.tam, paquetes: r.armar, kg: r.kg })),
+      /** Cada paquete de granel y de dónde sale: para elegirlo al confirmar. */
+      paquetes: plan.renglones.map((r: any) => ({
+        clave: r.clave, nombre: r.nombre, tam: r.tam, pedidos: r.pedidos, armados: r.armados, capacidad: r.capacidad,
+        desdeEnvasados: r.desdeEnvasados, armar: r.armar, deArmados: r.deArmados, kg: r.kg, sinCubrir: r.sinCubrir,
+      })),
       /* Quién puede fraccionar en esa sucursal, solo si queda algo por armar:
        * el que carga lo armado elige ahí mismo, aunque no tenga la pantalla de
        * Fraccionamiento (la lista de operadores pide otro permiso). */
@@ -658,7 +677,9 @@ export class PresupuestosController {
   ordenesPendientes() { return this.svc.ordenesPendientes(); }
 
   @Get(':id/orden') @Permiso('ventas.presupuestos', 'presupuestos', 'ventas.ordenes')
-  orden(@Param('id', ParseIntPipe) id: number) { return this.svc.orden(id); }
+  orden(@Param('id', ParseIntPipe) id: number, @Query('envasados') envasados?: string) {
+    return this.svc.orden(id, envasados ? envasados.split(',') : undefined);
+  }
 
   @Post()
   crear(@Body() dto: CrearPresupuestoDto, @Auth() sesion: Sesion) {
@@ -689,7 +710,7 @@ export class PresupuestosController {
 
   @Post(':id/confirmar')
   confirmar(@Param('id', ParseIntPipe) id: number, @Body() dto: ConfirmarDto, @Auth() sesion: Sesion) {
-    return this.svc.confirmar(id, dto?.usuarioId, this.opciones(sesion));
+    return this.svc.confirmar(id, dto?.usuarioId, this.opciones(sesion), dto?.envasados);
   }
 
   @Post(':id/armar')

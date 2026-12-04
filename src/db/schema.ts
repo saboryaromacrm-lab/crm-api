@@ -1150,7 +1150,7 @@ export const ofertas = pgTable('ofertas', {
   dias: text('dias').notNull().default(''),
   /** Ids de sucursal en CSV. '' = todas. Chico y estable: no amerita tabla. */
   sucursales: text('sucursales').notNull().default(''),
-  /** Solo tipo ticket: medios de pago que la habilitan, CSV. '' = cualquiera. */
+  /** Medios de pago con que vale, CSV. '' = cualquiera. La de ticket: todo el ticket; las demás (3/12/2026): la parte en oferta. */
   mediosPago: text('medios_pago').notNull().default(''),
 
   /**

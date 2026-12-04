@@ -63,7 +63,7 @@ import { resolverOperador } from '../usuarios/usuarios.module';
 import { conPermisosBase } from '../auth/permisos-base';
 import { esNotaCredito, etiquetaVenta, letraDe } from './etiqueta';
 import { descuentoCuponNeto } from '../cupones/reglas';
-import { mediosDeDescuento, mediosLegibles, normalizarMedios, pagoFueraDeLista } from './medios-descuento';
+import { faltaPorMedios, mediosDeDescuento, mediosLegibles, normalizarMedios, pagoFueraDeLista } from './medios-descuento';
 import { cargosNoPermitidos, mensajeCargoNoPermitido } from './cargo-extra';
 import { garantizaPrecio } from '../presupuestos/precio-garantizado';
 
@@ -3468,15 +3468,20 @@ export class VentasService {
     let monto = 0; let renglones = 0;
     for (const it of items ?? []) {
       if (it.listaId == null || !listas.has(it.listaId)) continue;
-      const cantidad = Number(it.cantidad) || 0;
-      const precio = Number(it.precioUnitario ?? it.precioLista) || 0;
-      const bonificado = cantidad * precio * (1 - (Number(it.descuento) || 0) / 100);
-      const netoCrudo = bonificado - Math.min(Math.max(0, Number(it.ofertaDescuento) || 0), bonificado);
-      const ivaP = it.iva != null ? Number(it.iva) : 21;
-      monto += money(netoCrudo) + money((netoCrudo * ivaP) / 100);
+      monto += this.totalDelRenglon(it);
       renglones += 1;
     }
     return { monto: money(monto), renglones };
+  }
+
+  /** Lo que paga un renglón, con IVA: la misma cuenta que `calcularTotales` (neto redondeado + IVA redondeado). */
+  private totalDelRenglon(it: any) {
+    const cantidad = Number(it.cantidad) || 0;
+    const precio = Number(it.precioUnitario ?? it.precioLista) || 0;
+    const bonificado = cantidad * precio * (1 - (Number(it.descuento) || 0) / 100);
+    const netoCrudo = bonificado - Math.min(Math.max(0, Number(it.ofertaDescuento) || 0), bonificado);
+    const ivaP = it.iva != null ? Number(it.iva) : 21;
+    return money(netoCrudo) + money((netoCrudo * ivaP) / 100);
   }
 
   /**
@@ -3545,29 +3550,84 @@ export class VentasService {
   }
 
   /**
-   * Igual que el precio por monto, una oferta de ticket puede exigir medio de
-   * pago ("10% pagando en efectivo"). Se valida al confirmar, que es cuando el
-   * medio existe. Las ofertas por cantidad no dependen de cómo se pague.
+   * LAS OFERTAS QUE EXIGEN MEDIO DE PAGO. Se validan al confirmar, que es
+   * cuando el medio existe.
+   *
+   *   · LA DE TICKET («10% pagando en efectivo»): el descuento es sobre todo el
+   *     ticket, así que TODO se paga con esos medios (como los descuentos con
+   *     nombre).
+   *   · LA DE ARTÍCULOS («3×2 solo en efectivo», 3/12/2026, pedido del dueño):
+   *     lo que está en oferta se paga con esos medios; el resto del ticket, con
+   *     cualquiera. Es la regla por partes del precio mayorista, y se mide
+   *     junto con ella (`faltaPorMedios`): la misma plata no cubre dos partes.
+   *
+   * Ninguna va a cuenta corriente: al confirmar no hay pago que mirar.
    */
-  private async validarMediosPagoOfertas(items: any[], condicionPago: string, pagos: VentaPagoDto[]) {
-    const ids = [...new Set(items.map((it: any) => it.ofertaId).filter(Boolean))] as number[];
-    const exigentes = await this.ofertas.ticketConMedios(ids);
+  private async validarMediosPagoOfertas(items: any[], condicionPago: string, pagos: VentaPagoDto[], config?: any) {
+    const usadas = (items ?? []).filter((it: any) => it.ofertaId && (Number(it.ofertaDescuento) || 0) > 0);
+    const ids = [...new Set(usadas.map((it: any) => it.ofertaId))] as number[];
+    const exigentes = await this.ofertas.conMedios(ids);
+    if (!exigentes.length) return;
     for (const o of exigentes) {
-      const permitidos = o.mediosPago.split(',').map((m: string) => m.trim()).filter(Boolean);
-      const legibles = permitidos.join(' / ');
+      const legibles = mediosLegibles(o.medios);
       if (condicionPago !== 'contado') {
         throw new BadRequestException(
-          `La oferta "${o.nombre}" solo vale pagando al contado (${legibles}). Quitala o cambiá la condición de pago.`,
+          `La oferta «${o.nombre}» solo vale pagando al contado con ${legibles}: no va a cuenta corriente. `
+          + 'Cobrala al contado o sacá la oferta del ticket.',
         );
       }
-      const usados = (pagos ?? []).filter((p) => Number(p.importe) > 0).map((p) => p.medio);
-      const invalido = usados.find((m) => !permitidos.includes(m));
-      if (invalido) {
+      if (o.tipo !== 'ticket') continue;
+      const otro = pagoFueraDeLista(o.medios, pagos);
+      if (otro) {
         throw new BadRequestException(
-          `La oferta "${o.nombre}" solo vale pagando con ${legibles}. Se está usando "${invalido}".`,
+          `La oferta «${o.nombre}» exige que TODO el ticket se pague con ${legibles}, `
+          + `y se está usando ${mediosLegibles([otro.medio])}. Sacá la oferta o cobrá todo con ${legibles}.`,
         );
       }
     }
+    const porArticulo = new Map(exigentes.filter((o) => o.tipo !== 'ticket').map((o) => [o.id, o]));
+    if (!porArticulo.size) return;
+    /* Las partes: cada renglón en oferta con sus medios; si además es mayorista,
+     * con los medios que sirven para las dos cosas. Los mayoristas sin oferta
+     * también entran: comparten la plata. */
+    const regla = await this.reglaMayorista(config);
+    const partes: { medios: string[]; monto: number; nombre: string }[] = [];
+    for (const it of items ?? []) {
+      const o = it.ofertaId && (Number(it.ofertaDescuento) || 0) > 0 ? porArticulo.get(it.ofertaId) : null;
+      const may = !!regla && it.listaId != null && regla.listas.has(it.listaId);
+      if (!o && !may) continue;
+      let medios: string[] = o ? o.medios : regla!.permitidos;
+      if (o && may) medios = medios.filter((m) => regla!.permitidos.includes(m));
+      const nombre = o ? `la oferta «${o.nombre}»` : 'la parte mayorista';
+      if (!medios.length) {
+        throw new BadRequestException(
+          `${o!.nombre} se paga con ${mediosLegibles(o!.medios)} y el precio mayorista solo con ${regla!.legibles}: no hay un medio que sirva para las dos. `
+          + 'Sacá la oferta o volvé a precio minorista.',
+        );
+      }
+      partes.push({ medios, monto: this.totalDelRenglon(it), nombre });
+    }
+    const falta = faltaPorMedios(partes, pagos);
+    if (falta) {
+      const quienes = falta.nombres.join(' y ');
+      throw new BadRequestException(
+        `${quienes.charAt(0).toUpperCase()}${quienes.slice(1)} se paga${falta.nombres.length > 1 ? 'n' : ''} con ${mediosLegibles(falta.medios)}: `
+        + `$${falta.exigido.toFixed(2)}, y con ${falta.medios.length > 1 ? 'esos medios' : 'ese medio'} hay $${falta.cargado.toFixed(2)}. `
+        + 'Cargá esa parte así, o sacá la oferta si el cliente paga con otro medio.',
+      );
+    }
+  }
+
+  /**
+   * ANTES DE MANDAR EL MONTO AL QR DE MERCADO PAGO: los mismos candados de medio
+   * que corren al confirmar (ofertas, cupones y descuentos con nombre). Si
+   * fallaran después de que el cliente pagó, la plata quedaría cobrada y la
+   * venta sin cerrar.
+   */
+  async validarMediosAntesDelQr(items: any[], pagos: { medio: string; importe: number | string }[], config?: any) {
+    await this.validarMediosPagoOfertas(items, 'contado', pagos as any, config);
+    await this.validarMediosPagoCupones(items, 'contado', pagos as any);
+    await this.validarDescuentosAlCobrar(items, 'contado', pagos as any);
   }
 
   /**
@@ -4005,7 +4065,7 @@ export class VentasService {
     // provisorio pendiente cumple la regla (la intención quedó registrada).
     this.validarMediosFacturar(tipo, pagos, config);
     const esMayorista = await this.validarMediosMayorista(tot.items, condicionPago, pagos, config);
-    await this.validarMediosPagoOfertas(tot.items, condicionPago, pagos);
+    await this.validarMediosPagoOfertas(tot.items, condicionPago, pagos, config);
     await this.validarMediosPagoCupones(tot.items, condicionPago, pagos);
     this.validarMediosPagoDescuentos(tot.items, condicionPago, pagos, descuentosPorLista.values());
     await this.validarCredito(cliente, config, condicionPago, tot.total);
@@ -4479,7 +4539,7 @@ export class VentasService {
       }
     }
     const esMayorista = await this.validarMediosMayorista(borrador.items, condicionPago, pagos, config);
-    await this.validarMediosPagoOfertas(borrador.items, condicionPago, pagos);
+    await this.validarMediosPagoOfertas(borrador.items, condicionPago, pagos, config);
     await this.validarMediosPagoCupones(borrador.items, condicionPago, pagos);
     /*
      * LOS DESCUENTOS CON NOMBRE, RELEÍDOS DE LA BASE.
