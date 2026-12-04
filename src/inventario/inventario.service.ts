@@ -2394,34 +2394,41 @@ export class InventarioService {
   }
 
   /**
-   * LOS PAQUETES QUE FALTAN PARA UN PEDIDO (3/10/2026, pedido del dueño: la
-   * tienda online vende los paquetes del granel y, al confirmar el pedido, el
-   * ERP «fracciona solo» lo que falte).
+   * DE DÓNDE SALEN LOS PAQUETES DE GRANEL DE UN PEDIDO (3/10/2026; origen
+   * elegible 4/12/2026, pedido del dueño).
    *
-   * Agrupa los renglones de PAQUETE de un granel por (producto, paquete) y,
-   * para cada uno, compara lo pedido con los paquetes YA ARMADOS en la
-   * sucursal. Si faltan, mira cuántos se pueden armar con el granel suelto:
-   * el granel es UN pozo por producto y los paquetes del mismo producto comen
-   * de él en el orden del pedido (estable y explicable, igual que
-   * `completarPreparado` de las transferencias). Armar consume exactamente
-   * `tamKg` por paquete (la merma va al costo, no al stock).
+   * Agrupa los renglones de PAQUETE de un granel por (producto, paquete). Cada
+   * uno sale, por defecto, DEL MADRE: se fracciona lo que alcance el granel y el
+   * resto sale de los paquetes ya envasados. Marcado `desdeEnvasados`, al revés:
+   * primero los envasados y lo que falte se arma con el granel. El granel es UN
+   * pozo por producto, sin lo que el mismo pedido lleva del madre en bolsa
+   * cerrada, y los paquetes comen de él en el orden del pedido (estable y
+   * explicable, igual que `completarPreparado` de las transferencias). Armar
+   * consume exactamente `tamKg` por paquete (la merma va al costo, no al stock).
    *
    * Solo LEE: es la vista previa que se muestra antes de confirmar, y la misma
    * cuenta la repite `paquetesPorArmar` con candado.
    */
   async planPaquetes(
-    sucursalId: number, items: { productoId: number; presentacionId?: number | null; cantidad: number }[],
+    sucursalId: number,
+    items: { productoId: number; presentacionId?: number | null; cantidad: number; desdeEnvasados?: boolean }[],
     tx: any = this.db, conCandado = false,
   ) {
     const leer = conCandado ? this.cantConCandado.bind(this) : this.cant.bind(this);
-    const juntos = new Map<string, { productoId: number; presentacionId: number; cantidad: number }>();
+    const juntos = new Map<string, { productoId: number; presentacionId: number; cantidad: number; desdeEnvasados: boolean }>();
+    const bolsaKg = new Map<number, number>();
     for (const it of items || []) {
       const presId = it.presentacionId ?? null;
       const c = Number(it.cantidad) || 0;
-      if (presId == null || !(c > 0)) continue;
+      if (!(c > 0)) continue;
+      if (presId == null) {
+        bolsaKg.set(Number(it.productoId), (bolsaKg.get(Number(it.productoId)) ?? 0) + c);
+        continue;
+      }
       const k = `${it.productoId}:${presId}`;
-      const x = juntos.get(k) ?? { productoId: Number(it.productoId), presentacionId: Number(presId), cantidad: 0 };
+      const x = juntos.get(k) ?? { productoId: Number(it.productoId), presentacionId: Number(presId), cantidad: 0, desdeEnvasados: false };
       x.cantidad += c;
+      x.desdeEnvasados ||= !!it.desdeEnvasados;
       juntos.set(k, x);
     }
     if (!juntos.size) return { renglones: [] as any[], kgTotales: 0 };
@@ -2431,23 +2438,27 @@ export class InventarioService {
     const prodDe = await this.productosDe(tx, [...juntos.values()].map((x) => x.productoId));
     const granelQueda = new Map<number, number>();
     const renglones: any[] = [];
-    for (const x of juntos.values()) {
+    for (const [clave, x] of juntos) {
       const prod = prodDe.get(x.productoId);
       const pres = presDe.get(x.presentacionId);
       if (!prod || prod.tipo !== 'granel' || !pres || pres.productoId !== x.productoId || !(pres.tamKg > 0)) continue;
       const armados = Math.max(0, await leer(tx, x.productoId, sucursalId, x.presentacionId, 'disponible'));
-      if (x.cantidad <= armados + 1e-9) continue;
       if (!granelQueda.has(x.productoId)) {
-        granelQueda.set(x.productoId, Math.max(0, await leer(tx, x.productoId, sucursalId, null, 'disponible')));
+        const granel = await leer(tx, x.productoId, sucursalId, null, 'disponible');
+        granelQueda.set(x.productoId, Math.max(0, this.cant3(granel - (bolsaKg.get(x.productoId) ?? 0))));
       }
       const granel = granelQueda.get(x.productoId)!;
-      const faltan = Math.ceil(x.cantidad - armados - 1e-9);
-      const armar = Math.max(0, Math.min(faltan, Math.floor(granel / pres.tamKg + 1e-9)));
+      const capacidad = Math.floor(granel / pres.tamKg + 1e-9);
+      const armar = Math.min(capacidad, x.desdeEnvasados
+        ? Math.max(0, Math.ceil(x.cantidad - armados - 1e-9))
+        : Math.ceil(x.cantidad - 1e-9));
+      const deArmados = Math.min(armados, Math.max(0, x.cantidad - armar));
       const kg = this.cant3(armar * pres.tamKg);
       granelQueda.set(x.productoId, this.cant3(granel - kg));
       renglones.push({
-        productoId: x.productoId, presentacionId: x.presentacionId, nombre: prod.nombre, tam: this.fmtTam(pres.tamKg),
-        tamKg: pres.tamKg, pedidos: x.cantidad, armados, faltan, armar, kg, sinCubrir: faltan - armar,
+        clave, productoId: x.productoId, presentacionId: x.presentacionId, nombre: prod.nombre, tam: this.fmtTam(pres.tamKg),
+        tamKg: pres.tamKg, pedidos: x.cantidad, armados, capacidad, desdeEnvasados: x.desdeEnvasados,
+        armar, deArmados, kg, sinCubrir: Math.max(0, this.cant3(x.cantidad - armar - deArmados)),
       });
     }
     return { renglones, kgTotales: this.cant3(renglones.reduce((a, r) => a + r.kg, 0)) };
@@ -2455,19 +2466,23 @@ export class InventarioService {
 
   /**
    * CUÁNTOS PAQUETES DE CADA RENGLÓN QUEDAN «POR ARMAR» (0206, pedido del
-   * dueño). Confirmar el pedido no fracciona: lo que falta armar se reserva como
-   * GRANEL y se fracciona recién al cargar lo armado, por lo que se armó de
+   * dueño). Confirmar el pedido no fracciona: lo que sale del granel se reserva
+   * como GRANEL y se fracciona recién al cargar lo armado, por lo que se armó de
    * verdad. Antes se fraccionaba al confirmar y, si después no había con qué
    * armar, quedaba registrado un fraccionado que nunca pasó.
    *
    * Misma cuenta que `planPaquetes`, con candado. Los renglones del mismo
-   * paquete toman primero los ya armados, en el orden del pedido.
+   * paquete se reparten lo que sale del granel en el orden del pedido: del
+   * madre, cada uno toma primero el granel; de los envasados, primero los armados.
    */
-  async paquetesPorArmar(tx: any, sucursalId: number, items: { id: number; productoId: number; presentacionId: number | null; cantidad: number }[]) {
+  async paquetesPorArmar(
+    tx: any, sucursalId: number,
+    items: { id: number; productoId: number; presentacionId: number | null; cantidad: number; desdeEnvasados?: boolean }[],
+  ) {
     const plan = await this.planPaquetes(sucursalId, items, tx, true);
     const porArmar = new Map<number, number>();
     for (const r of plan.renglones) {
-      let hay = r.armados;
+      let hay = r.desdeEnvasados ? r.deArmados : 0;
       let armar = r.armar;
       for (const it of items) {
         if (!(armar > 0)) break;
