@@ -44,7 +44,7 @@ import { exigirFueraDeConciliado } from '../common/conciliacion';
 import { ECHEQ_EN_CARTERA, ECHEQ_VIVOS, ajustarPendientesTx, faltaCompromiso } from '../proveedores/echeqs';
 import { exigirFueraDeCashflow, type OpcionesCashflow } from '../cashflow/vinculo';
 import { CuentasPropiasController, CuentasPropiasService, cuentaDeTransferencia, nombreCuentaSql } from './cuentas-propias';
-import { ajustePorAnulacion, exigirCuentaAbierta } from '../cafeteria/cuenta';
+import { ajustePorAnulacion, exigirCuentaAbierta, segunCorte, sinIvaHasta } from '../cafeteria/cuenta';
 import { bloqueosEdicion, diaAuditoria, pesosAuditoria, textoForma, type InfoEdicion } from './editar-pago';
 import type { DestinoPago } from './destinos';
 import {
@@ -187,6 +187,15 @@ export class CrearPagoDto {
    */
   @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
   fletes?: DescuentoFleteDto[];
+  /**
+   * LO DE COFFIT LO PAGA COFFIT (4/12/2026, pedido del dueño). De las facturas
+   * que se pagan, la parte de Coffit que Coffit transfiere desde su cuenta: en
+   * la MISMA transacción nace un pago «Lo pagó Coffit» por esto y el pago
+   * propio cubre el resto. Cada importe, a lo sumo lo que a Coffit le queda de
+   * esa factura (`parteCoffitPendiente`), justo.
+   */
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => ImputacionDto)
+  parteCoffit?: ImputacionDto[];
   /** "Sí, es otro pago": la segunda confirmación ante un pago gemelo del día (409). */
   @IsOptional() @IsBoolean() confirmarDuplicado?: boolean;
   /**
@@ -743,6 +752,41 @@ export class PagosProveedorService implements OnApplicationBootstrap {
    * mercadería solo puede ir a comprobantes, uno de gastos solo a gastos —
    * listar lo que la aplicación va a rechazar sería ofrecer un botón roto.
    */
+  /**
+   * LO QUE A COFFIT LE QUEDA POR PAGAR DE CADA FACTURA (4/12/2026): su parte
+   * —la MISMA cifra que suma su cuenta corriente, a precio final desde 0176—,
+   * con las notas que la ajustan (ND suma, NC resta) y sin lo que Coffit ya
+   * pagó directo (0228). No mira el saldo de la factura: lo topea quien la usa.
+   */
+  async parteCoffitPendiente(ex: any, comprobanteIds: number[]): Promise<Map<number, number>> {
+    const ids = [...new Set(comprobanteIds.filter((x) => x > 0))];
+    const out = new Map<number, number>(ids.map((id) => [id, 0]));
+    if (!ids.length) return out;
+    const [papeles, pagadas, corte] = await Promise.all([
+      ex.select({
+        id: comprobantes.id, ref: comprobantes.refComprobanteId, tipo: comprobantes.tipo, fecha: comprobantes.fecha,
+        cuentaFecha: comprobantes.cuentaFecha, neto: comprobantes.netoCafeteria, final: comprobantes.finalCafeteria,
+      }).from(comprobantes).where(and(
+        eq(comprobantes.estado, 'confirmado'),
+        or(inArray(comprobantes.id, ids), and(inArray(comprobantes.refComprobanteId, ids), inArray(comprobantes.tipo, ['nota_credito', 'nota_debito']))),
+      )),
+      ex.select({ id: proveedorImputaciones.comprobanteId, importe: sql<number>`sum(${proveedorImputaciones.importe})` })
+        .from(proveedorImputaciones)
+        .innerJoin(proveedorPagos, eq(proveedorPagos.id, proveedorImputaciones.pagoId))
+        .where(and(inArray(proveedorImputaciones.comprobanteId, ids), eq(proveedorPagos.estado, 'activo'), eq(proveedorPagos.medio, 'pago_coffit')))
+        .groupBy(proveedorImputaciones.comprobanteId),
+      sinIvaHasta(ex),
+    ]);
+    for (const c of papeles) {
+      const id = ids.includes(c.id) ? c.id : c.ref;
+      const parte = segunCorte(corte, c.cuentaFecha ?? c.fecha, Number(c.neto) || 0, Number(c.final) || 0);
+      out.set(id, (out.get(id) ?? 0) + (c.tipo === 'nota_credito' ? -parte : parte));
+    }
+    for (const x of pagadas) out.set(x.id, (out.get(x.id) ?? 0) - Number(x.importe));
+    for (const [id, v] of out) out.set(id, Math.max(0, money(v)));
+    return out;
+  }
+
   async documentosPendientes(proveedorId: number, destino?: string, ex: any = this.db) {
     const [gs, cs] = await Promise.all([
       destino === 'mercaderia' ? [] : ex.select().from(gastos).where(and(
@@ -1033,6 +1077,17 @@ export class PagosProveedorService implements OnApplicationBootstrap {
      * agregar sobre el split.
      */
     await exigirPagoCoffit(this.db, dto);
+    const parteCoffit = dto.parteCoffit ?? [];
+    const importeCoffit = money(parteCoffit.reduce((a, x) => a + money(x.importe), 0));
+    if (parteCoffit.length) {
+      if (!proveedorId || destino !== 'mercaderia' || esFlete || parteCoffit.some((x) => !x.comprobanteId || x.gastoId)) {
+        throw new BadRequestException('La parte de Coffit va contra facturas de mercadería de un proveedor.');
+      }
+      if (dto.medio === 'pago_coffit') {
+        throw new BadRequestException('Si todo lo paga Coffit, es un solo pago «Lo pagó Coffit»: no hace falta partirlo.');
+      }
+      await exigirCuentaAbierta(this.db, dto.fecha ?? null, 'registrar un pago de Coffit con esa fecha');
+    }
     const formas = await Promise.all((dto.formas ?? []).map(async (f) => ({
       medio: f.medio as any,
       importe: money(f.importe),
@@ -1232,6 +1287,38 @@ export class PagosProveedorService implements OnApplicationBootstrap {
        * imputado a una factura que nadie terminó de pagar.
        */
       await this.aplicarFletes(tx, dto.fletes ?? [], proveedorId, dto.usuarioId, cruzaSucursales);
+
+      /*
+       * LA PARTE DE COFFIT, ANTES QUE EL PAGO PROPIO (4/12/2026). Mismo motivo
+       * que los fletes: baja el saldo de la factura y el pago propio cae por lo
+       * que queda. Coffit paga JUSTO lo suyo: más le dejaría plata a favor por
+       * una compra que no era de él, y menos dejaría la factura a medias.
+       */
+      if (parteCoffit.length) {
+        const pendiente = await this.parteCoffitPendiente(tx, parteCoffit.map((x) => x.comprobanteId!));
+        for (const x of parteCoffit) {
+          if (Math.abs(money(x.importe) - (pendiente.get(x.comprobanteId!) ?? 0)) > EPS) {
+            throw new BadRequestException(
+              `De esa factura a Coffit le tocan ${(pendiente.get(x.comprobanteId!) ?? 0).toFixed(2)}: su pago va por eso justo, no por ${money(x.importe).toFixed(2)}.`,
+            );
+          }
+        }
+        const [pagoCoffit] = await tx.insert(proveedorPagos).values({
+          fecha: dto.fecha ? new Date(`${dto.fecha.slice(0, 10)}T00:00:00`) : undefined,
+          proveedorId,
+          medio: 'pago_coffit',
+          destino: 'mercaderia',
+          importe: importeCoffit,
+          aplicado: 0,
+          concepto: (concepto ? `Lo pagó Coffit · ${concepto}` : 'Lo pagó Coffit').slice(0, 300),
+          referencia: (dto.referencia ?? '').trim(),
+          sucursalId,
+          usuarioId: dto.usuarioId ?? null,
+          estado: 'activo',
+          observaciones: `Su parte, junto con el pago #${pago.id} de Sabor y Aroma.`,
+        }).returning();
+        await this.aplicar(tx, pagoCoffit.id, parteCoffit, dto.usuarioId, cruzaSucursales);
+      }
 
       if (dto.imputaciones?.length) {
         await this.aplicar(
@@ -1571,7 +1658,15 @@ export class PagosProveedorService implements OnApplicationBootstrap {
          *    un monto suelto sigue rebotando como siempre.
          */
         const consumePagoEntero = desdePagoExistente && Math.abs(importe - saldoPago) <= EPS;
-        const exentoDelModo = pago.esFlete || enAltaComprobante || consumePagoEntero;
+        /*
+         * 4) LA PARTE DE COFFIT (4/12/2026). Coffit paga lo suyo de la factura y
+         *    Sabor y Aroma el resto: el pago de Coffit no es el saldo, pero es
+         *    EXACTAMENTE su porción del papel (como el flete, declarada), y el
+         *    resto lo cubre otro pago que sí pasa por este candado.
+         */
+        const parteDeCoffit = pago.medio === 'pago_coffit'
+          && Math.abs(importe - (await this.parteCoffitPendiente(tx, [c.id])).get(c.id)!) <= EPS;
+        const exentoDelModo = pago.esFlete || enAltaComprobante || consumePagoEntero || parteDeCoffit;
         if (!exentoDelModo && pago.proveedorId && Math.abs(importe - saldoDoc) > EPS) {
           const [provModo] = await tx.select({ modoCuenta: proveedores.modoCuenta })
             .from(proveedores).where(eq(proveedores.id, pago.proveedorId)).limit(1);
