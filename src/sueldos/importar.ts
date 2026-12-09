@@ -85,18 +85,95 @@ async function personalErp(db: Db) {
     .map((p) => ({ id: Number(p.id), nombre: String(p.nombre), activo: Number(p.activo) === 1 }));
 }
 
-/** Lo que trae el archivo y a quién del personal del ERP iría cada ficha (mismo nombre; si no, se crea). No toca nada. */
+export type Persona = { id: number; nombre: string; activo: boolean };
+export type Propuesta = {
+  propuesto: number | 'nuevo';
+  /** adelantos: sus adelantos de la caja fueron a esa persona · nombre: se llama igual · parecido: hay que mirarlo · nuevo: no hay nadie */
+  por: 'adelantos' | 'nombre' | 'parecido' | 'nuevo';
+  detalle: string;
+};
+
+/** El nombre para comparar: sin tildes ni mayúsculas, y sin lo que va entre paréntesis («Agustin (Admin)» → «agustin»). */
+const nombreBase = (s: unknown) => norm(String(s ?? '').replace(/\([^)]*\)/g, ' '));
+
+/**
+ * A QUIÉN DEL PERSONAL DEL ERP VA CADA FICHA (9/12/2026, pedido del dueño: «mapear los empleados de acá con los que
+ * exporta la app»). En orden de seguridad:
+ *  1. por sus ADELANTOS: los que la app trajo de la caja del ERP guardan de dónde vinieron (`ext_id` «caja-114»,
+ *     «cashflow-296») y ese movimiento dice a qué persona fue. Es un dato, no un parecido.
+ *  2. por NOMBRE igual (sin tildes, mayúsculas ni lo que va entre paréntesis);
+ *  3. PARECIDO: el nombre de la ficha está dentro del de una sola persona («Sonia luz» → «Sonia Luz Gómez»), o el
+ *     primer nombre coincide con uno solo. Se propone, pero se marca para mirarlo;
+ *  4. si no hay nadie, se crea.
+ * Una persona va a una sola ficha: la primera que la reclama por un dato más seguro se la queda.
+ * `adelantosDe`: ficha → (persona → cuántos de sus adelantos fueron a ella).
+ */
+export function proponerEnlaces(fichas: { id: number; nombre: string }[], personal: Persona[],
+  adelantosDe: Map<number, Map<number, number>>): Map<number, Propuesta> {
+  const r = new Map<number, Propuesta>();
+  const usados = new Set<number>();
+  const quien = new Map(personal.map((p) => [p.id, p]));
+  const libres = () => personal.filter((p) => !usados.has(p.id)).sort((a, b) => Number(b.activo) - Number(a.activo));
+  const poner = (f: { id: number }, id: number | 'nuevo', por: Propuesta['por'], detalle: string) => {
+    r.set(f.id, { propuesto: id, por, detalle });
+    if (typeof id === 'number') usados.add(id);
+  };
+  for (const f of fichas) {
+    const conteo = [...(adelantosDe.get(f.id) ?? new Map()).entries()].filter(([id]) => quien.has(id)).sort((a, b) => b[1] - a[1]);
+    if (!conteo.length || usados.has(conteo[0][0])) continue;
+    const [id, n] = conteo[0];
+    const otros = conteo.slice(1).map(([o, k]) => `${quien.get(o)!.nombre} (${k})`);
+    poner(f, id, otros.length ? 'parecido' : 'adelantos', `${n} adelanto${n === 1 ? '' : 's'} de la caja fueron a esta persona`
+      + (otros.length ? `; otros a ${otros.join(', ')}: revisalo` : ''));
+  }
+  for (const f of fichas) {
+    if (r.has(f.id)) continue;
+    const p = libres().find((x) => nombreBase(x.nombre) === nombreBase(f.nombre));
+    if (p) poner(f, p.id, 'nombre', 'Se llama igual');
+  }
+  for (const f of fichas) {
+    if (r.has(f.id)) continue;
+    const base = nombreBase(f.nombre);
+    const palabras = base.split(' ').filter(Boolean);
+    const contiene = libres().filter((x) => { const n = ` ${nombreBase(x.nombre)} `; return palabras.length > 0 && palabras.every((w) => n.includes(` ${w} `)); });
+    const mismoPrimero = libres().filter((x) => nombreBase(x.nombre).split(' ')[0] === palabras[0]);
+    const candidatos = contiene.length ? contiene : mismoPrimero;
+    if (candidatos.length === 1) poner(f, candidatos[0].id, 'parecido', `Nombre parecido a «${candidatos[0].nombre}»: revisá que sea la misma persona`);
+    else poner(f, 'nuevo', 'nuevo', candidatos.length > 1
+      ? `Hay ${candidatos.length} parecidos (${candidatos.map((x) => x.nombre).join(', ')}): elegí cuál`
+      : 'No está en el personal del ERP: se crea');
+  }
+  return r;
+}
+
+/** Los adelantos de la app que vinieron de la caja del ERP: a qué persona fue cada movimiento. ficha → persona → cuántos. */
+async function adelantosPorFicha(db: Db, exp: Exportacion): Promise<Map<number, Map<number, number>>> {
+  const deFicha = new Map<string, number>();
+  for (const a of exp.tablas.adelantos ?? []) {
+    const ext = String(a.ext_id ?? '');
+    if (/^(caja|cashflow)-\d+$/.test(ext)) deFicha.set(ext, Number(a.emp_id));
+  }
+  const ids = (pre: string) => [...deFicha.keys()].filter((k) => k.startsWith(`${pre}-`)).map((k) => Number(k.slice(pre.length + 1)));
+  const r = new Map<number, Map<number, number>>();
+  if (!deFicha.size) return r;
+  const filas = await db.filas<{ k: string; p: number }>(`SELECT 'caja-' || id AS k, personal_id AS p FROM caja_movimientos WHERE id = ANY(?::int[]) AND personal_id IS NOT NULL
+    UNION ALL SELECT 'cashflow-' || id, personal_id FROM cashflow_movimientos WHERE id = ANY(?::int[]) AND personal_id IS NOT NULL`, ids('caja'), ids('cashflow'));
+  for (const f of filas) {
+    const ficha = deFicha.get(String(f.k));
+    if (ficha === undefined) continue;
+    const m = r.get(ficha) ?? new Map<number, number>();
+    m.set(Number(f.p), (m.get(Number(f.p)) ?? 0) + 1);
+    r.set(ficha, m);
+  }
+  return r;
+}
+
+/** Lo que trae el archivo y a quién del personal del ERP iría cada ficha (ver `proponerEnlaces`). No toca nada. */
 export async function verImportacion(db: Db, exp: Exportacion) {
   const personal = await personalErp(db);
-  const porNombre = new Map<string, number>();
-  for (const p of [...personal].sort((a, b) => Number(b.activo) - Number(a.activo))) if (!porNombre.has(norm(p.nombre))) porNombre.set(norm(p.nombre), p.id);
-  const usados = new Set<number>();
-  const fichas = exp.tablas.empleados.map((e) => {
-    const p = porNombre.get(norm(e.nombre));
-    const propuesto = p !== undefined && !usados.has(p) ? p : 'nuevo';
-    if (typeof propuesto === 'number') usados.add(propuesto);
-    return { id: Number(e.id), nombre: String(e.nombre), activo: Number(e.activo ?? 1) === 1, propuesto };
-  });
+  const base = exp.tablas.empleados.map((e) => ({ id: Number(e.id), nombre: String(e.nombre), activo: Number(e.activo ?? 1) === 1 }));
+  const propuestas = proponerEnlaces(base, personal, await adelantosPorFicha(db, exp));
+  const fichas = base.map((f) => ({ ...f, ...propuestas.get(f.id)! }));
   const hoy: Record<string, number> = {};
   for (const t of TABLAS) hoy[t] = Number(await db.columna(`SELECT count(*) FROM sue_${t}`));
   return {
