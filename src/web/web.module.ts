@@ -263,6 +263,17 @@ export class WebController {
   @Permiso('web.estadisticas')
   editarLink(@Param('id', ParseIntPipe) id: number, @Body() dto: EditarLinkDto) { return this.links.editar(id, dto); }
 
+  /**
+   * El link para compartir una oferta (Ventas › Ofertas, 5/12/2026): uno por
+   * tienda donde sale. Es de quien arma las ofertas, no de Métricas: el link
+   * medible que crea queda igual a la vista en Tienda online › Métricas.
+   */
+  @Post('ofertas/:id/links')
+  @Permiso('ventas.ofertas', 'ofertas')
+  linksDeOferta(@Param('id', ParseIntPipe) id: number, @Auth() sesion: Sesion) {
+    return this.tienda.linksDeOferta(id, sesion?.usuarioId ?? null);
+  }
+
   /** Cómo se ve un producto en cada tienda (Compras › Productos › pestaña Tienda online). */
   @Get('productos/:id')
   @Permiso('compras.productos')

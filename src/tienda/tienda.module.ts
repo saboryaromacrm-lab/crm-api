@@ -49,7 +49,7 @@ import {
   feriados, feriadoSucursales,
 } from '../db/schema';
 import { costoNetoPresentacion, costoPrecioEntry, formatoActivo, formatoDeCosto, precioVentaFila } from '../inventario/pricing';
-import { ofertaAlcanza, valeElDia } from '../ventas/ventas.module';
+import { ofertaAlcanza, textoDias, valeElDia } from '../ventas/ventas.module';
 import { ListasModule } from '../listas/listas.module';
 import { ListasService } from '../listas/listas.module';
 import { ConfiguracionModule, ConfiguracionService } from '../configuracion/configuracion.module';
@@ -67,7 +67,7 @@ import { finalDe, MEDIOS_TIENDA, mejorPorMedio } from '../cupones/reglas';
 import { VistaPreviaController, VistaPreviaService } from './vista-previa';
 import { describirPromo, puntoValido } from './barrios/reglas';
 import { clasificarLlegada } from '../web/origen-llegada';
-import { LinksTiendaService } from '../web/links';
+import { LinksTiendaService, rutaProductoTienda } from '../web/links';
 import { DIAS_BUSQUEDA, agendaEnvios, cuandoDe, excepcionesDe, localDeEnvios } from './horario-envio';
 
 const money = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
@@ -108,12 +108,23 @@ const CATALOGO_TTL_MS = 15_000;
  * dueño: el cartel de bienvenida la anuncia a todos); del piso del envío sin
  * costo queda solo SI hay uno.
  */
-export function sinPrecios(cat: any) {
+export function sinPrecios(cat: any, ofertasConPrecio = true) {
   const limpiar = ({ precio, oferta, precioKg, precioPaquete, ahorroPct, ahorroMinorista, ...resto }: any) => resto;
   return {
     ...cat, conPrecios: false, cliente: null, listaId: null, listaNombre: '', montoMinimoCamioneta: 0,
     hayMinimoEnvio: Number(cat.montoMinimoCamioneta) > 0,
-    items: cat.items.map((it: any) => ({ ...limpiar(it), ...(it.variantes ? { variantes: it.variantes.map(limpiar) } : {}) })),
+    /*
+     * LO QUE ESTÁ EN OFERTA SE VE CON PRECIO (5/12/2026, Lucas: «cuando estén en
+     * oferta se muestren los precios, pero a la vez que también tenga que
+     * registrarse»): el producto con alguna oferta (`promos`, también las «solo
+     * en efectivo») viaja entero y marcado `precioVisible`; comprar sigue
+     * pidiendo el ingreso (el sitio usa `conPrecios` para el carrito).
+     * SOLO EN LA MINORISTA (9/12/2026): en la mayorista sería mostrarle el
+     * precio mayorista a cualquiera; ahí se pasa `ofertasConPrecio = false`.
+     */
+    items: cat.items.map((it: any) => (ofertasConPrecio && it.promos?.length
+      ? { ...it, precioVisible: true }
+      : { ...limpiar(it), ...(it.variantes ? { variantes: it.variantes.map(limpiar) } : {}) })),
   };
 }
 
@@ -302,7 +313,7 @@ export class TiendaService {
     }
     const [completo, s] = await Promise.all([this.catalogoCompleto(), this.accesos.sesion(token)]);
     const cat = { ...completo, ...deQuienMira };
-    return s ? { ...cat, cliente: await this.accesos.datosCheckout(s) } : sinPrecios(cat);
+    return s ? { ...cat, cliente: await this.accesos.datosCheckout(s) } : sinPrecios(cat, false);
   }
 
   /**
@@ -329,6 +340,60 @@ export class TiendaService {
 
   /** El catálogo de un modo CON precios: el del bot de WhatsApp (0237), que ya decidió qué modo le toca al cliente. */
   async catalogoDelModo(modo: Modo) { return (await this.armado(modo)).catalogo; }
+
+  /**
+   * EL LINK DE UNA OFERTA PARA COMPARTIR (5/12/2026, pedido del dueño: «si lanzo
+   * una oferta de un producto, la url para comprar directo eso; si son varios,
+   * para la sección»). Sale del MISMO catálogo que ve el cliente, por modo: si
+   * la oferta queda en un solo producto, su página; si en varios,
+   * `/tienda?promo=<id>`. Cada uno es un link medible (0195) —deja la tienda en
+   * su modo y cuenta visitas y pedidos—, uno por oferta y modo aunque se pida
+   * varias veces. Si no sale en ninguna tienda, dice por qué en vez de dar un
+   * link que lleva a una página vacía.
+   */
+  async linksDeOferta(id: number, usuarioId: number | null) {
+    const o = (await this.ofertasSvc.listar()).find((x) => x.id === id);
+    if (!o) throw new NotFoundException('Esa oferta no existe.');
+    const motivo = await this.porQueNoEnTienda(o);
+    if (motivo) return { links: [], motivo };
+    /* Recién creada o editada, la copia del catálogo (15 s) todavía no la tiene. */
+    this.cache.invalidar();
+    const { ve } = await this.visibles();
+    const links: { modo: Modo; productos: number; producto: string | null; codigo: string; destino: string }[] = [];
+    for (const modo of ['minorista', 'mayorista'] as Modo[]) {
+      if (!ve[modo]) continue;
+      const items = (await this.armado(modo)).catalogo.items.filter((it: any) => it.promos?.includes(id));
+      if (!items.length) continue;
+      const destino = items.length === 1 ? rutaProductoTienda(items[0]) : `/tienda?promo=${id}`;
+      const l = await this.links.paraDestino({ nombre: `Oferta: ${o.nombre}`.slice(0, 80), modo, destino }, usuarioId);
+      links.push({ modo, productos: items.length, producto: items.length === 1 ? items[0].nombre : null, codigo: l.codigo, destino });
+    }
+    return {
+      links,
+      /* Las «solo en efectivo» llevan link pero la tienda no muestra su precio: que quien lo comparte lo sepa. */
+      aviso: links.length && String(o.mediosPago ?? '').trim()
+        ? 'Es «solo en efectivo»: en la tienda los productos se ven a su precio normal, sin el de la oferta (la tienda no sabe con qué va a pagar el cliente).'
+        : null,
+      motivo: links.length ? null
+        : 'Ningún producto de la oferta está publicado en la tienda con las listas de precio tildadas (o otra oferta le gana en todos).',
+    };
+  }
+
+  /** Lo que deja a una oferta fuera de la tienda, con las mismas reglas que `ofertasWeb`; null = puede estar. */
+  private async porQueNoEnTienda(o: any): Promise<string | null> {
+    if (o.tipo === 'combo' || o.tipo === 'ticket') return 'Los combos y las ofertas al ticket no se muestran en la tienda: corren solo en la caja.';
+    if (!o.activa) return 'La oferta está apagada.';
+    const ahora = new Date();
+    if (o.desde && ahora < new Date(o.desde)) return `Empieza el ${fechaArgentina(new Date(o.desde)).split('-').reverse().join('/')}: el link se arma desde ese día.`;
+    if (o.hasta && ahora > new Date(o.hasta)) return 'La oferta ya venció.';
+    if (!valeElDia(o.dias, ahora)) return `Hoy no corre (solo ${textoDias(String(o.dias))}): el link se arma un día que corra.`;
+    const suc = await this.sucursalTienda();
+    const ids = String(o.sucursales ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (suc && ids.length && !ids.includes(String(suc.id))) {
+      return `No corre en ${suc.nombre}, que es el local que surte a la tienda: tildalo en Sucursales.`;
+    }
+    return null;
+  }
 
   /**
    * El catálogo del modo y, aparte, el POZO de cada granel (granel suelto
@@ -449,6 +514,15 @@ export class TiendaService {
        * descuento por medio en el sitio son los cupones (0190). */
       .filter((o: any) => o.tipo !== 'combo' && o.tipo !== 'ticket' && !String(o.mediosPago ?? '').trim() && ofertaVigente(o, suc?.id ?? null))
       .map((o: any) => ({ ...o, listasSet: new Set(String(o.listas ?? '').split(',').map((x: string) => Number(x.trim())).filter(Boolean)) }));
+    /*
+     * LAS «SOLO EN EFECTIVO» TAMBIÉN TIENEN LINK (5/12/2026, Lucas: «yo quiero
+     * que efectivo igual se cree el link»). No se aplican (ver arriba): solo
+     * marcan en `promos` los productos que alcanzan, para armar su sección.
+     */
+    const ofertasDeMedio = ofertasActivas
+      .filter((o: any) => o.tipo !== 'combo' && o.tipo !== 'ticket' && String(o.mediosPago ?? '').trim() && ofertaVigente(o, suc?.id ?? null))
+      .map((o: any) => ({ ...o, listasSet: new Set(String(o.listas ?? '').split(',').map((x: string) => Number(x.trim())).filter(Boolean)) }));
+    const promosDeMedio = new Map<number, Set<number>>();
 
     /** Minorista (0185): los avisos de las promos de hoy y el cartel de envío gratis por barrio. */
     const barriosPortada = minorista ? await this.barrios.portada() : null;
@@ -638,6 +712,12 @@ export class TiendaService {
        */
       const ofertaDe = (presentacionId: number | null, precioUnidad: number, por: number, listaId: number) => {
         const r = { productoId: p.id, presentacionId, marcaId: p.marcaId, categoriaId: p.categoriaId, etiquetas: etiquetasIds };
+        for (const o of ofertasDeMedio) {
+          if (o.listasSet.size && !o.listasSet.has(listaId)) continue;
+          if (!ofertaAlcanza(o, r)) continue;
+          const s = promosDeMedio.get(p.id) ?? new Set<number>();
+          s.add(o.id); promosDeMedio.set(p.id, s);
+        }
         let mejor: any = null;
         let mejorPrecio: number | null = null;
         for (const o of ofertasWeb) {
@@ -934,6 +1014,18 @@ export class TiendaService {
       if (!porVencer.length) continue;
       it.porVencer = true;
       it.venceEl = porVencer.map((o: any) => o.venceEl).filter(Boolean).sort()[0] ?? null;
+    }
+
+    /*
+     * EN QUÉ OFERTAS ESTÁ (5/12/2026): las que le ganaron en el producto o en
+     * alguna de sus opciones. Es lo que arma la sección de una oferta
+     * (`/tienda?promo=<id>`, el link de la oferta) y viaja aun sin sesión, como
+     * `porVencer`: un número de oferta no es plata.
+     */
+    for (const it of items) {
+      const ids = new Set<number>([it.oferta, ...(it.variantes ?? []).map((v: any) => v.oferta)].filter(Boolean).map((o: any) => o.id));
+      for (const id of promosDeMedio.get(it.id) ?? []) ids.add(id);
+      if (ids.size) it.promos = [...ids];
     }
 
     /* Lo que no se puede comprar, al final de cada listado (22/10/2026): el orden estable deja todo lo demás como estaba. */
