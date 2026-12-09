@@ -148,3 +148,24 @@ test('armado: los descuentos se abren por qué, por local, y el total los suma',
   assert.equal(b2.descuentos, 150, 'el detalle suma el renglón');
   assert.deepEqual(r.meses[0].total.hechos.descuentosPor, { 'oferta:3x2 galletitas': 100, 'nombre:Empleados': 70 });
 });
+
+test('armado: desde que liquida Sueldos manda Sueldos (cada persona en la sucursal de su local) sobre la planilla y el rubro', () => {
+  const ale = { id: 3, nombre: 'Ale', sucursalId: 2, reparto: null, aguinaldo: false, alta: '2026-01-01', baja: null, sueldos: [{ desde: '2026-01', bruto: 600_000, cargas: 0 }] };
+  const rubros = [...catalogos().rubros, { id: 12, nombre: 'Sueldos y cargas sociales', tipo: 'fijo', resultado: 'sueldos', reparte: true, activa: true }];
+  const h = { ...vacios(), gastos: [{ mes: '2026-12', suc: null, rubro: 12, importe: 700_000 }] };
+  const sueldos = new Map([['2026-12', { sinRecibo: ['Eli'], estimados: ['Sol'], personas: [
+    { clave: 's1', nombre: 'Ana', sucursalId: 2, importe: 900_000, real: false },
+    { clave: 's0', nombre: 'Pagos sueltos y fichas borradas', sucursalId: null, importe: 50_000, real: true },
+  ] }]]);
+  const r = armarEstado(h, catalogos({ rubros, empleados: [ale], sueldos }), ['2026-12'], new Set(['2026-12']), '', '2026-12-10');
+  const m = r.meses[0];
+  assert.equal(m.origen.sueldos, 'sueldos');
+  assert.deepEqual(m.total.hechos.sueldosPor, { s1: r2(900_000 * 10 / 31), s0: 50_000 },
+    'ni la planilla (Ale) ni el rubro; el mes en curso, por los días (lo que ya es de hasta hoy, entero)');
+  assert.equal(m.baldes.find((b) => b.balde === 2)!.hechos.sueldos, r2(900_000 * 10 / 31));
+  assert.equal(m.info.sueldosIgnorados, 700_000);
+  assert.deepEqual(m.info.sueldosSinRecibo, ['Eli']);
+  assert.deepEqual(m.info.sueldosEstimados, ['Sol']);
+  const antes = armarEstado(h, catalogos({ rubros, empleados: [ale], sueldos }), ['2026-11'], new Set(['2026-11']));
+  assert.equal(antes.meses[0].origen.sueldos, 'empleados', 'antes de Sueldos, la planilla como siempre');
+});

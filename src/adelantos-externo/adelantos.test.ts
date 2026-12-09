@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { esConceptoAdelanto } from '../cashflow/conceptos';
+import { esConceptoAdelanto, esConceptoSueldo } from '../cashflow/conceptos';
+import { empleadoDelMovimiento } from '../personal/personal';
 import { armarRespuesta, detalleDeMotivo, rangoPedido, type Adelanto } from './adelantos';
 
 test('concepto de adelanto: egreso que dice «adelanto», sin importar tildes ni mayúsculas', () => {
@@ -8,6 +9,27 @@ test('concepto de adelanto: egreso que dice «adelanto», sin importar tildes ni
   assert.ok(esConceptoAdelanto({ nombre: 'ADELANTO aguinaldo', tipo: 'egreso' }));
   assert.ok(!esConceptoAdelanto({ nombre: 'Adelantos sueldos', tipo: 'ingreso' }));
   assert.ok(!esConceptoAdelanto({ nombre: 'Sueldos', tipo: 'egreso' }));
+});
+
+test('concepto de pago de sueldo: egreso que dice «sueldo» y no es un adelanto', () => {
+  assert.ok(esConceptoSueldo({ nombre: 'Sueldos', tipo: 'egreso' }));
+  assert.ok(esConceptoSueldo({ nombre: 'Pago de SUELDO', tipo: 'egreso' }));
+  assert.ok(!esConceptoSueldo({ nombre: 'Adelantos sueldos', tipo: 'egreso' }));
+  assert.ok(!esConceptoSueldo({ nombre: 'Sueldos', tipo: 'ingreso' }));
+});
+
+test('pago de sueldo: pide el empleado y el mes (hasta el actual); el mes va al detalle', async () => {
+  const db = { execute: async () => ({ rows: [{ id: 7, nombre: 'Karen', usuario_id: null }] }) } as any;
+  const sueldos = { nombre: 'Sueldos', tipo: 'egreso' };
+  assert.deepEqual(await empleadoDelMovimiento(db, sueldos, 7, 'en mano', '2026-11'),
+    { personalId: 7, detalle: 'Karen · sueldo de noviembre 2026 · en mano', sueldoMes: '2026-11' });
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', undefined), /de qué mes/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2026-13'), /de qué mes/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2999-01'), /de qué mes/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, null, '', '2026-11'), /a qué empleado se le pagó/);
+  assert.deepEqual(await empleadoDelMovimiento(db, { nombre: 'Adelantos sueldos', tipo: 'egreso' }, 7, '', '2026-11'),
+    { personalId: 7, detalle: 'Karen', sueldoMes: null }, 'el adelanto no lleva mes');
+  assert.deepEqual(await empleadoDelMovimiento(db, { nombre: 'Luz', tipo: 'egreso' }, 7, 'x', '2026-11'), { personalId: null, detalle: 'x', sueldoMes: null });
 });
 
 test('el período: sin fechas el mes en curso; mal o al revés, error', () => {

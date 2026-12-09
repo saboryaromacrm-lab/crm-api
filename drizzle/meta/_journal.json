@@ -1779,6 +1779,13 @@
       "when": 1797552000000,
       "tag": "0253_gerencia_compras",
       "breakpoints": true
+    },
+    {
+      "idx": 254,
+      "version": "7",
+      "when": 1797638400000,
+      "tag": "0254_sueldos",
+      "breakpoints": true
     }
   ]
 }

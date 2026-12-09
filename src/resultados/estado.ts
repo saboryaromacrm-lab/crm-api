@@ -28,9 +28,12 @@
  *   REPARTO POR % (0216). Un gasto, un gasto fijo o un empleado repartido entre
  *   locales va a cada uno por su porcentaje, antes que por su local.
  *
- *   SUELDOS. Si hay empleados cargados para el mes, manda la planilla (sueldo
- *   + cargas + 1/12 de aguinaldo) y lo cargado en el rubro Sueldos no se suma
- *   (serían los pagos: contarlos sería duplicar). Sin empleados, lo cargado.
+ *   SUELDOS. Desde que Sueldos se liquida en el ERP (diciembre 2026), manda
+ *   Sueldos (`cat.sueldos`: lo de Sueldos › Resumen, persona por persona, en la
+ *   sucursal de su local). Antes: si hay empleados cargados para el mes, manda
+ *   la planilla (sueldo + cargas + 1/12 de aguinaldo). En los dos casos lo
+ *   cargado en el rubro Sueldos no se suma (serían los pagos: contarlos sería
+ *   duplicar). Sin ninguno de los dos, lo cargado.
  *
  *   GANANCIAS (persona humana). Solo la empresa entera, por lo acumulado del
  *   año calendario con la escala de ARCA. La base es el resultado antes de
@@ -46,6 +49,8 @@ import {
   type Bien, type Empleado, type Escala, type GastoFijo, type Hechos, type RepartoLocal, type Tasa,
 } from './reglas';
 
+import type { SueldosMes } from '../sueldos/costo';
+
 type Fila = Record<string, any>;
 export type Rubro = { id: number; nombre: string; tipo: string; resultado: string; reparte: boolean; activa: boolean };
 export type HechosLeidos = {
@@ -58,6 +63,8 @@ export type Catalogos = {
   config: { amortizaciones: boolean; gananciasBase: 'facturado' | 'todo'; diferenciasInventario?: boolean; fletesEnCosto?: boolean };
   /** Los gastos fijos y los meses en que tienen gasto cargado (0216). */
   fijos: GastoFijo[]; emitidos: Map<number, Set<string>>;
+  /** Los meses que liquida Sueldos (src/sueldos/costo): manda sobre la planilla y el rubro. */
+  sueldos?: Map<string, SueldosMes>;
 };
 /** Los papeles de rubro que tienen su propio estimado o no entran: un gasto fijo de esos no estima (0216). */
 /** Lo excluido por ser flete de mercadería ya incluido en el costo (0244); no es un rubro. */
@@ -115,6 +122,9 @@ export function armarEstado(h: HechosLeidos, cat: Catalogos, mesesCalculo: strin
     const info = {
       sueldosIgnorados: 0, excluidos: {} as Record<string, number>, mpSinDato: 0,
       empleadosSinSueldo: [] as string[], sinTasaMunicipal: [] as number[],
+      /** Mixtos o en blanco sin el recibo del mes en Sueldos: no se pueden costear (cuentan $0). */
+      sueldosSinRecibo: [] as string[],
+      sueldosEstimados: [] as string[],
       /** Gastos fijos que todavía no se cargaron: cuentan con su estimado (0216). */
       fijosEstimados: [] as { id: number; nombre: string; importe: number }[],
     };
@@ -201,12 +211,13 @@ export function armarEstado(h: HechosLeidos, cat: Catalogos, mesesCalculo: strin
     const parteMes = dias / diasDelMes(mes);
     /* En curso: el empleado trabajó hasta hoy (o hasta su baja, si fue antes). */
     const hastaHoy = (e: Empleado) => (enCurso && (!e.baja || e.baja > hoy) ? { ...e, baja: hoy } : e);
-    const costos = cat.empleados
+    const deSueldos = cat.sueldos?.get(mes);
+    const costos = deSueldos ? [] : cat.empleados
       .map((e) => ({ e, c: costoEmpleadoMes(hastaHoy(e), mes) }))
       .filter((x): x is { e: Empleado; c: NonNullable<ReturnType<typeof costoEmpleadoMes>> } => x.c != null);
     for (const f of cat.fijos) {
       const papel = rubroDe.get(f.rubro)?.resultado ?? 'normal';
-      if (SIN_ESTIMADO_FIJO.has(papel) || (papel === 'sueldos' && costos.length)) continue;
+      if (SIN_ESTIMADO_FIJO.has(papel) || (papel === 'sueldos' && (costos.length || deSueldos))) continue;
       const importe = r2(estimadoFijoMes(f, mes, cat.emitidos.get(f.id)) * parteMes);
       if (!importe) continue;
       ponerGasto({ suc: f.sucursalId, rubro: f.rubro, importe, reparto: f.reparto });
@@ -256,9 +267,16 @@ export function armarEstado(h: HechosLeidos, cat: Catalogos, mesesCalculo: strin
       info.mpSinDato += f.sin_dato;
     }
 
-    /* 6 · Sueldos: la planilla, o lo cargado en el rubro si no hay planilla. */
-    const origenSueldos: 'empleados' | 'gastos' | 'nada' = costos.length ? 'empleados' : sueldosCargados.length ? 'gastos' : 'nada';
-    if (costos.length) {
+    /* 6 · Sueldos: los de Sueldos, la planilla, o lo cargado en el rubro si no hay ninguno. */
+    const origenSueldos: 'sueldos' | 'empleados' | 'gastos' | 'nada' = deSueldos ? 'sueldos' : costos.length ? 'empleados' : sueldosCargados.length ? 'gastos' : 'nada';
+    if (deSueldos) {
+      for (const p of deSueldos.personas) {
+        aBalde(p.sucursalId, r2(p.importe * (p.real ? 1 : parteMes)), rubroSueldos?.reparte ?? true, (x, v) => { x.sueldos += v; x.sueldosPor[p.clave] = r2((x.sueldosPor[p.clave] ?? 0) + v); });
+      }
+      info.sueldosSinRecibo.push(...deSueldos.sinRecibo);
+      info.sueldosEstimados.push(...deSueldos.estimados);
+      info.sueldosIgnorados = r2(sueldosCargados.reduce((a, g) => a + g.importe, 0));
+    } else if (costos.length) {
       for (const { e, c } of costos) {
         if (c.sinSueldo) info.empleadosSinSueldo.push(e.nombre);
         const clave = `e${e.id}`;

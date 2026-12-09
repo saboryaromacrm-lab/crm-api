@@ -30,6 +30,7 @@ import { hoyAr } from '../cafeteria/cuenta';
 import { CajaModule, CajaService } from '../caja/caja.module';
 import { FinanzasProveedorModule, FinanzasProveedorService } from '../proveedores/finanzas.module';
 import { PERMISO_CASHFLOW } from '../cashflow/a-controlar';
+import { deudaSueldos } from '../sueldos/costo';
 import {
   ORDEN_ENTRADA, ORDEN_SALIDA, TEXTO_ENTRADA, TEXTO_MEDIO, TEXTO_SALIDA, agrupar, claseConcepto, deDondeSalio, esDia,
   estimarSaldo, grupoCobro, grupoDelPago, r2, suma, sumarFugas, esPagoEnEfectivo, cuadrarEfectivo, esMes, bordesDelMes, cambioEnElMes,
@@ -91,13 +92,17 @@ export class PlataService {
     const d = esDia(q.desde) ? q.desde : primeroDelMes(hoy);
     const h = esDia(q.hasta) ? q.hasta : hoy;
     if (d > h) throw new BadRequestException('«Desde» no puede ser después de «hasta».');
-    const [efectivo, cuentas, mp, teDeben, debes, periodo] = await Promise.all([
+    const [efectivo, cuentas, mp, teDeben, deProveedores, periodo, sueldos] = await Promise.all([
       this.efectivo(), this.cuentas(), this.mercadoPago(), this.teDeben(), this.debes(), this.periodo(d, h),
+      /* Lo que se les debe a los empleados (Sueldos, desde diciembre 2026). Solo en la foto de hoy: los sueldos y
+       * recibos de Sueldos no guardan cómo estaban antes, así que en «¿Cómo terminé el mes?» no se sabe cuánto se debía. */
+      deudaSueldos((this.db as any).$client, hoy),
     ]);
+    const debes = { ...deProveedores, sueldos };
     const enCuentas = cuentas.reduce((a, c) => a + (c.estimado ?? 0), 0);
     const sinSaldo = cuentas.filter((c) => c.estimado == null).map((c) => c.nombre);
     const tenes = r2(efectivo.total + enCuentas + (mp.conectada ? mp.aLiberar : 0));
-    const debesTotal = r2(debes.proveedores + debes.gastosSinVitrina + debes.echeqsTerceros.total);
+    const debesTotal = r2(debes.proveedores + debes.gastosSinVitrina + debes.echeqsTerceros.total + sueldos.total);
     const avisos: string[] = [];
     if (!efectivo.central.arranco) avisos.push('El Cash Flow no arrancó: la caja central no está en la cuenta.');
     if (sinSaldo.length) avisos.push(`Sin saldo cargado: ${sinSaldo.join(', ')}. Hasta que lo cargues, esa plata no está en «Tenés».`);

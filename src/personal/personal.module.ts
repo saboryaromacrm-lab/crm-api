@@ -14,7 +14,7 @@ import { personal } from '../db/schema';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { PERMISO_CASHFLOW } from '../cashflow/a-controlar';
 import { PERMISO_CAJA_POSTERIOR } from '../caja/caja.module';
-import { empleadosVigentes } from './personal';
+import { empleadosConFicha, empleadosVigentes } from './personal';
 
 const limpio = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').slice(0, 80);
 
@@ -77,6 +77,11 @@ export class PersonalController {
   @Get('adelantos')
   @Permiso(PERMISO_CASHFLOW, 'diferencias', PERMISO_CAJA_POSTERIOR)
   adelantos() { return empleadosVigentes(this.db); }
+
+  /* Para un pago de sueldo: los que tienen ficha en Sueldos, también los de baja. */
+  @Get('sueldos')
+  @Permiso(PERMISO_CASHFLOW, 'diferencias', PERMISO_CAJA_POSTERIOR)
+  sueldos() { return empleadosConFicha(this.db); }
 }
 
 @Module({

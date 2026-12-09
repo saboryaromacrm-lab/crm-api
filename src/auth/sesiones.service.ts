@@ -6,6 +6,7 @@ import { roles, sesiones, sucursales, usuarios } from '../db/schema';
 import type { Sesion } from './auth.decoradores';
 import { rolCruzaSucursales } from './modo-sucursal';
 import { conPermisosBase } from './permisos-base';
+import { conSueldos, tieneSueldosSql } from '../sueldos/acceso';
 
 /**
  * EL ALMACÉN DE SESIONES
@@ -86,6 +87,7 @@ export class SesionesService {
         // respuesta, así que el nombre del rol se perdía en el primer F5.
         rolNombre: roles.nombre,
         permisos: roles.permisos,
+        sueldos: tieneSueldosSql(usuarios.id),
         modoSucursal: roles.modoSucursal,
         sucursalId: sucursales.id,
         sucursalNombre: sucursales.nombre,
@@ -135,8 +137,8 @@ export class SesionesService {
       rolId: f.rolId,
       rolClave: f.rolClave ?? '',
       rolNombre: f.rolNombre ?? '',
-      // Los del rol MÁS los de fábrica (ver `permisos-base.ts`).
-      permisos: conPermisosBase(f.permisos as string[], f.rolClave ?? ''),
+      // Los del rol MÁS los de fábrica (ver `permisos-base.ts`) MÁS `sueldos` si el dueño le dio acceso (src/sueldos/acceso).
+      permisos: conSueldos(conPermisosBase(f.permisos as string[], f.rolClave ?? ''), !!f.sueldos),
       sinSucursal: f.modoSucursal === 'ninguna',
       cruzaSucursales: rolCruzaSucursales(f),
       /* Para un puesto SIN SUCURSAL estos dos no significan nada: la fila de la

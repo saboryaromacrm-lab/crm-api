@@ -46,6 +46,7 @@ import { AManoModule } from './ventas/a-mano.module';
 import { VistaProfesionalModule } from './gerencia/vista-profesional.module';
 import { PlataModule } from './gerencia/plata.module';
 import { ComprasGerenciaModule } from './gerencia/compras.module';
+import { SueldosModule } from './sueldos/sueldos.module';
 import { CashflowModule } from './cashflow/cashflow.module';
 import { ResultadosModule } from './resultados/resultados.module';
 import { IndicadoresModule } from './indicadores/indicadores.module';
@@ -116,6 +117,8 @@ import { MercadoPagoModule } from './mercadopago/mercadopago.module';
     VencimientosModule,
     // El tablero de gestión: Rentabilidad (0072).
     GerenciaModule,
+    // Sueldos, traído de la app de sueldos (0254).
+    SueldosModule,
   ],
   controllers: [HealthController],
 })

@@ -2219,6 +2219,8 @@ export const cajaMovimientos = pgTable('caja_movimientos', {
   conceptoId: integer('concepto_id').references((): AnyPgColumn => cashflowConceptos.id, { onDelete: 'restrict' }),
   /** 0221: el empleado del adelanto de sueldo (obligatorio con un concepto de adelanto). */
   personalId: integer('personal_id').references((): AnyPgColumn => personal.id, { onDelete: 'restrict' }),
+  /** 0254: el mes de sueldo que se paga ('AAAA-MM'), con el concepto de sueldo (Sueldos › A pagar lo cuenta). */
+  sueldoMes: text('sueldo_mes'),
 }, (t) => ({
   ixSesion: index('ix_caja_mov_sesion').on(t.cajaSesionId),
 }));
@@ -2938,6 +2940,8 @@ export const cashflowMovimientos = pgTable('cashflow_movimientos', {
   anuladoMotivo: text('anulado_motivo').notNull().default(''),
   /** 0221: el empleado del adelanto de sueldo (obligatorio con un concepto de adelanto). */
   personalId: integer('personal_id').references((): AnyPgColumn => personal.id, { onDelete: 'restrict' }),
+  /** 0254: el mes de sueldo que se paga ('AAAA-MM'), con el concepto de sueldo (Sueldos › A pagar lo cuenta). */
+  sueldoMes: text('sueldo_mes'),
 }, (t) => ({
   ixFecha: index('ix_cashflow_mov_fecha').on(t.fecha),
 }));

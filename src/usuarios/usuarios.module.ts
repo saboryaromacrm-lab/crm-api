@@ -26,6 +26,7 @@ import { HORAS_VIDA_RECORDADA, SesionesService } from '../auth/sesiones.service'
 import { FrenoLogin } from '../auth/freno-login';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { PERMISOS_BASE, conPermisosBase } from '../auth/permisos-base';
+import { conSueldos, tieneSueldos } from '../sueldos/acceso';
 import { Auth, Permiso, Publico, type Sesion } from '../auth/auth.decoradores';
 import { rolCruzaSucursales } from '../auth/modo-sucursal';
 /* Dos funciones sueltas, no un servicio: el login las necesita antes de que
@@ -921,7 +922,7 @@ export class UsuariosService {
        * los del rol más los de fábrica (`permisos-base.ts`). Sin esto el
        * login devolvía menos claves que el refresco siguiente, y la sesión
        * recién abierta se comportaba distinto que al minuto. */
-      usuario: { ...publico(u, r), permisos: conPermisosBase(r?.permisos, r?.clave ?? '') },
+      usuario: { ...publico(u, r), permisos: conSueldos(conPermisosBase(r?.permisos, r?.clave ?? ''), await tieneSueldos(this.db, u.id)) },
       /* `null` para el puesto sin sucursal: el encabezado no muestra ninguna y
        * el contexto del frontend nace vacío, que es la verdad. */
       sucursal: sinSucursal ? null : { id: suc.id, nombre: suc.nombre },

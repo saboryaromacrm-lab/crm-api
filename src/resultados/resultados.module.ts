@@ -47,6 +47,7 @@ import { leerCatalogos, leerHechos, leerObjetivos } from './datos';
 import { ADMINISTRACION, CLAVE_FLETE, SIN_LOCAL, armarEstado } from './estado';
 import { PERMISO_RESULTADOS } from './permiso';
 import { RepartoDto, exigirReparto } from './reparto';
+import { costoSueldos } from '../sueldos/costo';
 import { MES_RE, diasDelMes, mesesEntre, r2, sumarMeses, totalDeducciones } from './reglas';
 
 /** El período más largo que se deja pedir (Ganancias suma desde enero del primer año). */
@@ -203,7 +204,8 @@ export class ResultadosService {
           { importe: Number(v.ivaSaldoInicial) || 0, mes: String(v.ivaSaldoMes ?? '') }),
         diasPorLocal(c, inicio, ultimoDia),
       ]);
-      const { meses, avisosGanancias } = armarEstado(hechos, cat, calculo, new Set(pedidos), foco, hoy);
+      const sueldos = await costoSueldos(c, calculo, hoy);
+      const { meses, avisosGanancias } = armarEstado(hechos, { ...cat, sueldos }, calculo, new Set(pedidos), foco, hoy);
       const ivaDe = new Map(iva.meses.map((m: any) => [m.mes, m]));
       const conIva = meses.map((m) => {
         const i: any = ivaDe.get(m.mes) ?? {};
@@ -228,6 +230,8 @@ export class ResultadosService {
         planilla: { empleados: cat.empleados.length, bienes: cat.bienes.length },
         /* Para abrir «Sueldos y cargas» por empleado (4/11/2026): sin los sueldos, que ya van en cada mes. */
         empleados: cat.empleados.map((e: any) => ({ id: e.id, nombre: e.nombre, sucursalId: e.sucursalId, reparto: e.reparto ?? null, aguinaldo: e.aguinaldo !== false })),
+        /* Los de Sueldos (desde diciembre 2026): «Sueldos y cargas» se abre por `s<id de la ficha>`. */
+        fichas: Object.fromEntries([...sueldos.values()].flatMap((m) => m.personas.map((p) => [p.clave, p.nombre]))),
         meses: conIva,
         objetivos,
         avisos: this.avisos(conIva.filter((m) => m.mes >= foco), cat, avisosGanancias, hasta === mesHoy),
@@ -248,7 +252,7 @@ export class ResultadosService {
       out.push({
         tono: 'info',
         texto: curso
-          ? `El último mes está en curso: los números son hasta hoy, y los sueldos, gastos fijos estimados y amortizaciones cuentan ${curso.dias} de ${curso.de} días, para compararlos con lo vendido. Lo cargado en Gastos va entero.`
+          ? `El último mes está en curso: los números son hasta hoy, y los sueldos, gastos fijos estimados y amortizaciones cuentan ${curso.dias} de ${curso.de} días, para compararlos con lo vendido. Lo cargado en Gastos va entero, igual que los pagos sueltos, libres y refuerzos de Sueldos (ya son lo de hasta hoy).`
           : 'El último mes está en curso: los números son hasta hoy.',
       });
     }
@@ -256,7 +260,7 @@ export class ResultadosService {
     if (sinCosto > 0) {
       out.push({ tono: 'warn', texto: `${sinCosto} renglón(es) vendidos sin costo cargado (${pesos(suma((m) => m.total.hechos.ventaSinCosto))} de venta): su costo no está en el costo de la mercadería vendida y el margen sale de más.` });
     }
-    if (!cat.empleados.length) {
+    if (!cat.empleados.length && meses.some((m) => m.origen.sueldos === 'gastos' || m.origen.sueldos === 'nada')) {
       out.push({ tono: 'warn', texto: meses.some((m) => m.origen.sueldos === 'gastos')
         ? 'No hay empleados cargados: los sueldos salen de lo cargado en el rubro Sueldos de Gastos (sin aguinaldo proporcional). Cargalos en Gerencia › Gastos fijos y sueldos › Sueldos.'
         : 'No hay sueldos: ni empleados cargados ni gastos en el rubro Sueldos. El resultado sale mejor de lo que es. Cargalos en Gerencia › Gastos fijos y sueldos › Sueldos.' });
@@ -274,7 +278,11 @@ export class ResultadosService {
         + `${lista.map((x) => `${x.nombre} ${pesos(x.importe)}`).join(' · ')}. Cuando cargues (o generes) el gasto real, lo reemplaza.` });
     }
     const ignorados = suma((m) => m.info.sueldosIgnorados);
-    if (ignorados > 0.009) out.push({ tono: 'info', texto: `${pesos(ignorados)} cargados en el rubro Sueldos de Gastos no se suman: manda la planilla de empleados (son los pagos; sumarlos sería contar dos veces).` });
+    if (ignorados > 0.009) out.push({ tono: 'info', texto: `${pesos(ignorados)} cargados en el rubro Sueldos de Gastos no se suman: manda ${meses.some((m) => m.origen.sueldos === 'sueldos') ? 'Sueldos' : 'la planilla de empleados'} (son los pagos; sumarlos sería contar dos veces).` });
+    const sinRecibo = [...new Set(meses.flatMap((m) => m.info.sueldosSinRecibo ?? []))];
+    if (sinRecibo.length) out.push({ tono: 'warn', texto: `Sin el recibo del mes en Sueldos (mixtos o en blanco): ${sinRecibo.join(', ')}. Cuentan $0 hasta que se cargue en Sueldos › Recibos.` });
+    const estimadosSue = [...new Set(meses.flatMap((m) => m.info.sueldosEstimados ?? []))];
+    if (estimadosSue.length) out.push({ tono: 'info', texto: `Sueldos estimados con el último recibo (todavía no está el del mes): ${estimadosSue.join(', ')}. Cuando se cargue en Sueldos › Recibos, cuenta el real.` });
     const sinSueldo = [...new Set(meses.flatMap((m) => m.info.empleadosSinSueldo))];
     if (sinSueldo.length) out.push({ tono: 'warn', texto: `Sin sueldo cargado para el período: ${sinSueldo.join(', ')}. Cuentan $0.` });
     const sinTasa = [...new Set(meses.flatMap((m) => m.info.sinTasaMunicipal))];

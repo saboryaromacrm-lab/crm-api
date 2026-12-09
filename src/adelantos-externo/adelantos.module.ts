@@ -98,5 +98,6 @@ export class AdelantosExternoController {
 @Module({
   controllers: [AdelantosExternoController],
   providers: [AdelantosExternoService],
+  exports: [AdelantosExternoService],   // Sueldos los lee directo (src/sueldos)
 })
 export class AdelantosExternoModule {}

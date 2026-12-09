@@ -33,6 +33,13 @@ export const esConceptoCambio = (nombre: unknown) => normal(nombre).includes('ef
 export const esConceptoAdelanto = (c: { nombre?: string | null; tipo?: string | null }) =>
   c?.tipo === 'egreso' && normal(c?.nombre).includes('adelanto');
 
+/**
+ * Un concepto de PAGO DE SUELDO (9/12/2026, pedido del dueño, con Sueldos en el ERP): todo EGRESO que diga «sueldo»
+ * y no sea un adelanto (hoy «Sueldos»). Pide el empleado y el mes que se le paga: Sueldos › A pagar lo cuenta.
+ */
+export const esConceptoSueldo = (c: { nombre?: string | null; tipo?: string | null }) =>
+  c?.tipo === 'egreso' && normal(c?.nombre).includes('sueldo') && !esConceptoAdelanto(c);
+
 /** Lo mínimo que estas reglas necesitan de un concepto. */
 export type ConceptoRegla = { nombre: string; tipo: string; clase: string; activo: boolean; gastoCategoriaId: number | null; pideDetalle: boolean };
 
