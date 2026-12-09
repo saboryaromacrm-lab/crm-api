@@ -49,6 +49,17 @@ export function destinoValido(v: unknown): string | null {
   return resto ? `${camino}?${resto}` : camino;
 }
 
+/**
+ * La página de un producto en la tienda: `/producto/<nombre>-<id>`. Espejo de
+ * `rutaProducto` del sitio (`saboryaroma-web/src/lib/rutas.ts`): manda el id del
+ * final, así que si el nombre cambia después, la página redirige sola.
+ */
+export function rutaProductoTienda(p: { id: number; nombre: string }) {
+  const slug = String(p.nombre ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').slice(0, 80).replace(/^-+|-+$/g, '');
+  return `/producto/${slug || 'producto'}-${p.id}`;
+}
+
 export class LinkDto {
   @IsString() @MaxLength(80) nombre!: string;
   @IsIn(['mayorista', 'minorista']) modo!: ModoTienda;
@@ -60,6 +71,9 @@ export class EditarLinkDto {
   @IsOptional() @IsString() @MaxLength(80) nombre?: string;
   @IsOptional() @IsBoolean() activo?: boolean;
 }
+
+/** Los `paraDestino` en curso por `modo|destino`, para que no creen dos links de la misma página. */
+const enCursoPorDestino = new Map<string, Promise<unknown>>();
 
 @Injectable()
 export class LinksTiendaService {
@@ -154,6 +168,39 @@ export class LinksTiendaService {
     const [l] = await this.db.update(webLinks).set(cambios).where(eq(webLinks.id, id)).returning();
     if (!l) throw new NotFoundException('Ese link no existe.');
     return l;
+  }
+
+  /**
+   * El link de una página, sin repetirlo (5/12/2026, links de las ofertas): si
+   * ya hay uno activo del mismo modo que lleva ahí, es ese —así lo medido se
+   * junta en uno solo aunque se toque el botón diez veces—; si no, uno nuevo.
+   */
+  async paraDestino(dto: LinkDto, usuarioId: number | null) {
+    /*
+     * De a uno por página (5/12/2026): dos pedidos juntos (la ventana del ERP
+     * lo pide dos veces al abrirse en desarrollo, o dos clics) no encontraban
+     * ninguno y creaban dos. Una API sola: alcanza con encolarlos en memoria.
+     */
+    const clave = `${dto.modo}|${dto.destino}`;
+    const turno = (enCursoPorDestino.get(clave) ?? Promise.resolve()).catch(() => null)
+      .then(() => this.buscarOCrear(dto, usuarioId));
+    enCursoPorDestino.set(clave, turno);
+    try {
+      return await turno;
+    } finally {
+      if (enCursoPorDestino.get(clave) === turno) enCursoPorDestino.delete(clave);
+    }
+  }
+
+  private async buscarOCrear(dto: LinkDto, usuarioId: number | null) {
+    const destino = destinoValido(dto.destino);
+    if (destino != null) {
+      const [l] = await this.db.select().from(webLinks)
+        .where(sql`${webLinks.modo} = ${dto.modo} AND ${webLinks.destino} = ${destino} AND ${webLinks.activo}`)
+        .orderBy(webLinks.id).limit(1);
+      if (l) return l;
+    }
+    return this.crear(dto, usuarioId);
   }
 
   /** Para la tienda (público): a dónde lleva un código activo, o null. */

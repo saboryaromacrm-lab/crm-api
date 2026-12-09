@@ -3,7 +3,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codigoNuevo, destinoValido } from './links';
+import { codigoNuevo, destinoValido, rutaProductoTienda } from './links';
+
+test('la página de un producto: el nombre sin tildes ni símbolos y el id al final, como el sitio', () => {
+  assert.equal(rutaProductoTienda({ id: 123, nombre: 'Tost Arroz Integral con Sal Molinos Ala x150g' }), '/producto/tost-arroz-integral-con-sal-molinos-ala-x150g-123');
+  assert.equal(rutaProductoTienda({ id: 7, nombre: 'Maní tostado ½ kg!' }), '/producto/mani-tostado-kg-7');
+  assert.equal(rutaProductoTienda({ id: 9, nombre: '***' }), '/producto/producto-9');
+});
 
 test('a dónde lleva: solo una página de la tienda, sin los parámetros que pone el link', () => {
   assert.equal(destinoValido(''), '/');

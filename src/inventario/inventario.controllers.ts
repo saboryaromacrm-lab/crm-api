@@ -974,6 +974,40 @@ export class OrdenPedidoController {
     return { pedido: p ?? null, enviado: enviado ?? null, nota };
   }
 
+  /**
+   * LO QUE LLEGÓ LA ÚLTIMA VEZ, PRODUCTO POR PRODUCTO (9/12/2026, pedido de
+   * Lucas: «muchos proveedores se piden online, no por orden de pedido, pero
+   * necesito ver igual qué cantidad llegó lo último»). Sale de lo que ENTRÓ, no
+   * de lo pedido: por cada producto, el último día en que entró stock de este
+   * proveedor (factura, remito o liquidación confirmados que ingresan
+   * mercadería), sumando los comprobantes de ese día —una entrega partida en
+   * factura A y liquidación cuenta entera—. Un renglón por producto y
+   * presentación, con el bulto con que se cargó y lo bonificado aparte, como
+   * «La última vez que entró mercadería» de Pedidos. Sin costos.
+   */
+  @Get('ultimo-ingreso/:proveedorId')
+  async ultimoIngreso(@Param('proveedorId', ParseIntPipe) proveedorId: number) {
+    const r = await this.db.execute(sql`
+      with ing as (
+        select ci.producto_id, (c.fecha at time zone 'America/Argentina/Buenos_Aires')::date as dia,
+          ci.cantidad, ci.costo_unitario, ci.por_bulto, ci.por_display, ci.presentacion_id
+        from comprobante_items ci join comprobantes c on c.id = ci.comprobante_id
+        where c.proveedor_id = ${proveedorId} and c.estado = 'confirmado' and c.recepcion
+          and c.tipo in ('factura', 'remito', 'liquidacion') and ci.producto_id is not null
+      ), ult as (select producto_id, max(dia) as dia from ing group by producto_id)
+      select i.producto_id as "productoId", i.dia::text as fecha, p.tipo = 'granel' as granel, pr.tam_kg::float as "tamKg",
+        sum(i.cantidad)::float as cantidad,
+        coalesce(sum(i.cantidad) filter (where i.costo_unitario <= 0), 0)::float as "sinCargo",
+        max(i.por_bulto) filter (where i.costo_unitario > 0) as "porBulto",
+        max(i.por_display) filter (where i.costo_unitario > 0) as "porDisplay"
+      from ing i join ult u on u.producto_id = i.producto_id and u.dia = i.dia
+      join productos p on p.id = i.producto_id
+      left join presentaciones pr on pr.id = i.presentacion_id
+      group by i.producto_id, i.dia, p.tipo, pr.id
+      order by i.producto_id, pr.tam_kg nulls first`);
+    return { productos: (r as any).rows ?? r };
+  }
+
   /** Los recordatorios del proveedor, o null si no tiene. */
   private async nota(proveedorId: number) {
     const [n] = await this.db.select({
