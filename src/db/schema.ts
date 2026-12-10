@@ -3605,6 +3605,12 @@ export const cuentasPropias = pgTable('cuentas_propias', {
   activa: boolean('activa').notNull().default(true),
   /** La cuenta de Mercado Pago conectada al ERP (0247): a esa le suman los cobros que baja la conciliación. Una sola. */
   esMercadoPago: boolean('es_mercado_pago').notNull().default(false),
+  /**
+   * De quién es la cuenta (0256): 'sya' (Sabor y Aroma) o 'coffit'. Una
+   * transferencia de Sabor y Aroma sale de una suya; «Lo pagó Coffit», de una de
+   * Coffit. Las de Coffit no cuentan en «¿Dónde está mi plata?».
+   */
+  negocio: text('negocio').notNull().default('sya'),
 });
 
 /**

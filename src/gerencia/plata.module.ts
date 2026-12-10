@@ -199,7 +199,7 @@ export class PlataService {
 
   private async cuentasAl(hasta: { t: string; dia: string }) {
     const cs = filas(await this.db.execute(sql`
-      select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa order by es_mercado_pago desc, nombre`));
+      select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa and negocio = 'sya' order by es_mercado_pago desc, nombre`));
     return Promise.all(cs.map(async (c) => {
       const [base] = filas(await this.db.execute(sql`
         select id, fecha, (fecha at time zone ${ZONA})::date::text as dia, saldo, al_cierre as "alCierre" from cuenta_saldos
@@ -217,7 +217,7 @@ export class PlataService {
 
   /** Lo cobrado con Mercado Pago hasta ese momento que se liberaba después (desde que se bajan los cobros). */
   private async mercadoPagoAl(hasta: { t: string; dia: string }) {
-    const [cta] = filas(await this.db.execute(sql`select id from cuentas_propias where es_mercado_pago and activa limit 1`));
+    const [cta] = filas(await this.db.execute(sql`select id from cuentas_propias where es_mercado_pago and activa and negocio = 'sya' limit 1`));
     const [a] = filas(await this.db.execute(sql`
       select coalesce(sum(neto), 0) as s, count(*)::int as n from mp_movimientos
        where estado = 'approved' and fecha < ${hasta.t}::timestamptz and liberacion > ${hasta.t}::timestamptz`));
@@ -364,7 +364,7 @@ export class PlataService {
 
   private async cuentas() {
     const cs = filas(await this.db.execute(sql`
-      select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa order by es_mercado_pago desc, nombre`));
+      select id, nombre, detalle, es_mercado_pago as "esMp" from cuentas_propias where activa and negocio = 'sya' order by es_mercado_pago desc, nombre`));
     return Promise.all(cs.map(async (c) => {
       const hist = filas(await this.db.execute(sql`
         select s.id, s.fecha, s.saldo, s.estimado, s.diferencia, s.nota, s.al_cierre as "alCierre", coalesce(u.nombre, '') as quien
@@ -384,7 +384,7 @@ export class PlataService {
 
   /** Lo que Mercado Pago ya cobró y todavía no liberó (de la cuenta conectada). */
   private async mercadoPago() {
-    const [cta] = filas(await this.db.execute(sql`select id, nombre from cuentas_propias where es_mercado_pago and activa limit 1`));
+    const [cta] = filas(await this.db.execute(sql`select id, nombre from cuentas_propias where es_mercado_pago and activa and negocio = 'sya' limit 1`));
     const [a] = filas(await this.db.execute(sql`
       select coalesce(sum(neto), 0) as s, count(*)::int as n, min(liberacion) as proxima from mp_movimientos
        where estado = 'approved' and liberacion > now()`));
@@ -712,8 +712,10 @@ export class PlataService {
     const saldo = r2(dto.saldo);
     if (!Number.isFinite(saldo)) throw new BadRequestException('El saldo tiene que ser un número.');
     return this.db.transaction(async (tx: any) => {
-      const [c] = filas(await tx.execute(sql`select id, nombre, detalle, es_mercado_pago as "esMp", activa from cuentas_propias where id = ${dto.cuentaPropiaId} for update`));
+      const [c] = filas(await tx.execute(sql`select id, nombre, detalle, es_mercado_pago as "esMp", activa, negocio from cuentas_propias where id = ${dto.cuentaPropiaId} for update`));
       if (!c || !c.activa) throw new NotFoundException('Esa cuenta no existe o está desactivada.');
+      /* 0256: la plata de Coffit no es de la empresa; su saldo no se carga acá. */
+      if (c.negocio !== 'sya') throw new BadRequestException(`«${c.nombre}» es una cuenta de Coffit: su plata no es de Sabor y Aroma y no entra en este cuadre.`);
       let esMp = !!c.esMp;
       if (dto.esMercadoPago === true && !esMp) {
         await tx.execute(sql`update cuentas_propias set es_mercado_pago = false where es_mercado_pago`);

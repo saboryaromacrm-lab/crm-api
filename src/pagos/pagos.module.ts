@@ -74,8 +74,9 @@ const MEDIOS = ['efectivo', 'transferencia', 'tarjeta_debito', 'tarjeta_credito'
  *   · Es un pago de UN SOLO medio: mezclado con plata propia en un pago mixto,
  *     la cuenta con Coffit no sabría qué parte fue suya. Si pagaron entre los
  *     dos, son dos pagos.
- *   · No sale de ningún cajón ni de ninguna cuenta propia: no es plata de la
- *     empresa (solo el efectivo genera egreso y solo la transferencia pide cuenta).
+ *   · No sale de ningún cajón ni de ninguna cuenta de Sabor y Aroma: no es
+ *     plata de la empresa. Sale de una cuenta DE COFFIT (0256): con cuentas de
+ *     Coffit cargadas en Mis cuentas, se dice de cuál (ver `cuentaDeTransferencia`).
  *   · No puede caer en un mes ya cerrado con Coffit: ese saldo se firmó.
  */
 async function exigirPagoCoffit(db: any, dto: { medio?: string; formas?: { medio: string }[]; fecha?: string; cambioPor?: string }) {
@@ -196,6 +197,9 @@ export class CrearPagoDto {
    */
   @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => ImputacionDto)
   parteCoffit?: ImputacionDto[];
+  /** De qué cuenta DE COFFIT sale su parte (0256): una de Mis cuentas de Coffit o, en su lugar, escrita a mano. */
+  @IsOptional() @IsInt() cuentaCoffitId?: number;
+  @IsOptional() @IsString() @MaxLength(80) cuentaCoffitAMano?: string;
   /** "Sí, es otro pago": la segunda confirmación ante un pago gemelo del día (409). */
   @IsOptional() @IsBoolean() confirmarDuplicado?: boolean;
   /**
@@ -1088,6 +1092,10 @@ export class PagosProveedorService implements OnApplicationBootstrap {
       }
       await exigirCuentaAbierta(this.db, dto.fecha ?? null, 'registrar un pago de Coffit con esa fecha');
     }
+    /* De qué cuenta de Coffit sale su parte (0256): como cualquier pago «Lo pagó Coffit». */
+    const cuentaCoffit = parteCoffit.length
+      ? await cuentaDeTransferencia(this.db, 'pago_coffit', { cuentaPropiaId: dto.cuentaCoffitId, cuentaAMano: dto.cuentaCoffitAMano })
+      : null;
     const formas = await Promise.all((dto.formas ?? []).map(async (f) => ({
       medio: f.medio as any,
       importe: money(f.importe),
@@ -1316,6 +1324,7 @@ export class PagosProveedorService implements OnApplicationBootstrap {
           usuarioId: dto.usuarioId ?? null,
           estado: 'activo',
           observaciones: `Su parte, junto con el pago #${pago.id} de Sabor y Aroma.`,
+          ...cuentaCoffit,
         }).returning();
         await this.aplicar(tx, pagoCoffit.id, parteCoffit, dto.usuarioId, cruzaSucursales);
       }
@@ -1963,11 +1972,15 @@ export class PagosProveedorService implements OnApplicationBootstrap {
     const formasDto = dto.formas ?? [];
     if (formasDto.length === 1) throw new BadRequestException('Un pago mixto tiene al menos dos partes: si es de un solo medio, elegí «Un solo medio».');
     await exigirPagoCoffit(this.db, { medio: dto.medio, formas: formasDto, cambioPor: dto.cambioPor, fecha: dto.fecha });
+    /* Las cuentas que el pago YA tenía (0256): un dato viejo de la cuenta del otro negocio no traba corregir el papel. */
+    const [previo] = await this.db.select({ c: proveedorPagos.cuentaPropiaId }).from(proveedorPagos).where(eq(proveedorPagos.id, id)).limit(1);
+    const tolerar = [previo?.c ?? null, ...(await this.db.select({ c: pagoFormas.cuentaPropiaId }).from(pagoFormas).where(eq(pagoFormas.pagoId, id))).map((x) => x.c)]
+      .filter((x): x is number => x != null);
     const formas = await Promise.all(formasDto.map(async (f) => ({
       medio: f.medio as any,
       importe: money(f.importe),
       fecha: f.fecha ? new Date(`${f.fecha}T00:00:00`) : null,
-      ...await cuentaDeTransferencia(this.db, f.medio, f),
+      ...await cuentaDeTransferencia(this.db, f.medio, f, null, { tolerar }),
     })));
     if (formas.length) {
       const suma = money(formas.reduce((a, f) => a + f.importe, 0));
@@ -1978,7 +1991,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
     const medio = (formas[0]?.medio ?? dto.medio) as any;
     const cambioPor = formas.length ? null : ((dto.cambioPor ?? '').trim() || null);
     if (cambioPor && medio !== 'transferencia') throw new BadRequestException('El efectivo por transferencia es un pago de un solo medio, por transferencia.');
-    const cuenta = formas.length ? { cuentaPropiaId: null, cuentaAMano: null } : await cuentaDeTransferencia(this.db, medio, dto, cambioPor);
+    const cuenta = formas.length
+      ? { cuentaPropiaId: null, cuentaAMano: null }
+      : await cuentaDeTransferencia(this.db, medio, dto, cambioPor, { tolerar, exigir: medio !== 'pago_coffit' });
     const importeEfectivo = formas.length
       ? money(formas.filter((f) => f.medio === 'efectivo').reduce((a, f) => a + f.importe, 0))
       : (medio === 'efectivo' || cambioPor ? importe : 0);
