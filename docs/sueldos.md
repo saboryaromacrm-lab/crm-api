@@ -32,8 +32,12 @@ poco, está declarado y probado aparte.
   les da secciones y niveles en Sueldos → Usuarios y permisos (la misma pantalla de la app, sin PIN, crear ni borrar).
   Se lee de la base en cada pedido. Quien tiene acceso recibe la clave `sueldos` en la sesión y ve el módulo en el menú;
   quien solo tiene la planilla entra directo a ella.
-- **Adelantos de la caja**: «Traer de la caja» lee directo los adelantos de la caja central y de los locales
-  (`AdelantosExternoService`), sin clave. El nombre es el de la ficha enlazada a ese empleado.
+- **Adelantos de la caja** (`src/sueldos/adelantos_caja.ts`, 10/12/2026): los que tienen el empleado elegido en la
+  caja de un local o en el Cash Flow entran SOLOS a su ficha cada vez que se abre Sueldos o se calcula la deuda, al mes
+  o semana de su día (`destinoAdelantoCaja` de la pantalla, en el motor). Si se anulan en la caja, se borran solos;
+  si su mes ya está cerrado, no se tocan y quedan en un aviso (Adelantos, A pagar y «¿Dónde está mi plata?»). Los que
+  se borran a mano en Sueldos se anotan en `sue_adelantos_descartados` (0255) y no vuelven a entrar. «Adelantos de la
+  caja» sigue para los viejos sin empleado elegido (van a la ficha de su mismo nombre al tocar Importar).
 - **Fichas ↔ personal**: cada ficha guardada se enlaza al empleado del personal con su nombre que no tenga ficha, o se
   crea, y sigue su nombre y su baja; borrada, se lo desactiva. Al personal que es un usuario del ERP no se le toca nada.
 - **Importar** (Sueldos → Importar desde la app, solo el superadmin): el archivo de «📦 Exportar todo para el ERP» de
@@ -47,20 +51,21 @@ poco, está declarado y probado aparte.
   con `node scripts/generar-motor-sueldos.mjs`: las funciones del Resumen, A pagar y el aguinaldo, con todo lo que usan,
   y la carga de datos de la pantalla. No se edita a mano; si cambia una cuenta en la pantalla, se vuelve a generar.
   Probado: da igual que Sueldos › Resumen (vista anual) en los 12 meses de 2026.
-- **Resultados** (desde diciembre 2026, `INICIO`): los sueldos salen del Resumen de Sueldos, persona por persona: lo que
+- **Resultados** (desde octubre 2026, `COSTO_DESDE`: el primer mes que vendió el ERP): los sueldos salen del Resumen de Sueldos, persona por persona: lo que
   cobra, las cargas del recibo y la parte del aguinaldo del mes (los meses cerrados, por la foto del cierre). Cada persona
   va a la sucursal de su local (Sueldos › Locales y sucursales; sin elegir, la que se llama igual; sin ninguna, se reparte
   por ventas). Manda sobre la planilla de empleados y sobre lo cargado en el rubro «Sueldos y cargas sociales» (que son
-  los pagos). El mes en curso cuenta los días que pasaron, como la planilla. Antes de diciembre, todo sigue igual.
+  los pagos). El mes en curso cuenta los días que pasaron, como la planilla. Antes de octubre, todo sigue igual
+  (septiembre lo liquidó Sueldos, pero sus ventas no están en el ERP: solo con sus sueldos daba −$16 M).
   A un mixto o en blanco sin el recibo de un mes sin cerrar se lo estima con su último recibo (con aviso); cuando se
   carga el recibo, cuenta el real. Sin ningún recibo anterior, cuenta $0 (con aviso).
   Van las cargas (a diferencia de COFFIT) porque en Sabor y Aroma el rubro que se deja de sumar es «Sueldos y cargas».
-- **Dónde está mi plata → Lo que debés**: «Les debés a los empleados» = de cada mes terminado desde diciembre, lo de
+- **Dónde está mi plata → Lo que debés**: «Les debés a los empleados» = de cada mes terminado desde diciembre (`INICIO`), lo de
   A pagar (efectivo) menos lo pagado desde la caja (salvo el sobre tildado en la app), más lo que falta pagar de aguinaldo (el cuadro «Aguinaldo del
   año» del Resumen), persona por persona. Lo pagado de más un mes se descuenta de lo que se le debe a esa persona de
   otro mes (nunca de otra). Quien no tiene el recibo o el sueldo cargado de un mes terminado va aparte («Sueldos sin
   liquidar»): no se sabe cuánto se le debe. Solo en la foto de hoy.
-- **Gastos fijos y sueldos › Sueldos** (la planilla de antes): avisa que desde diciembre manda Sueldos; queda para
+- **Gastos fijos y sueldos › Sueldos** (la planilla de antes): avisa que desde octubre manda Sueldos; queda para
   los meses anteriores.
 - **Pago de sueldo desde la caja** (dueño, 9/12/2026): el egreso «Sueldos» (todo egreso que diga «sueldo» y no sea
   adelanto) pide el empleado y el mes, en la caja de un local y en el Cash Flow (columna `sueldo_mes`). El empleado
@@ -68,6 +73,9 @@ poco, está declarado y probado aparte.
   A pagar muestra lo pagado de cada uno y tilda solo el sobre pagado completo (en el ERP no se tilda a mano; los
   tildados a mano en la app antes del traspaso siguen tildados, y no cuentan como deuda).
   Ya no se saca la plata de todos juntos con «Sueldos»: un egreso por persona.
+  «Qué se paga» (10/12/2026) ofrece primero el mes anterior (el en curso, con aviso) y los aguinaldos: `AAAA-A1` desde
+  junio y `AAAA-A2` desde diciembre. Esos van a 🎁 Aguinaldo como pagos en mano «de la caja» (se anulan en la caja, no
+  en Sueldos) y no a A pagar.
 
 ## Etapas
 

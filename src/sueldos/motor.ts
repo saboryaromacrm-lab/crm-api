@@ -2,7 +2,7 @@
 /* ============================================================================================
    MOTOR DE SUELDOS — GENERADO, NO EDITAR A MANO.
    Copiado tal cual de la pantalla de Sueldos (crm-dashboard/public/sueldos-pantallas/assets/js/app.js) por
-   scripts/generar-motor-sueldos.mjs: 113 funciones, las de totalesMes, cuadroMes, cierreDe, localDeEmp, resumenAPagar, apLeer, apPagado, aguiDeudas y lo que usan.
+   scripts/generar-motor-sueldos.mjs: 123 funciones, las de totalesMes, cuadroMes, cierreDe, localDeEmp, resumenAPagar, apLeer, apPagado, aguiDeudas, destinoAdelantoCaja y lo que usan.
    Para cambiar una cuenta se cambia en ese app.js y se vuelve a generar.
    Plata en PESOS (con decimales, como la pantalla).
    ============================================================================================ */
@@ -15,10 +15,11 @@ export function crearMotor(hoy: Date = new Date()): any {
   const MES_TRABAJO = new Date(ANIO, HOY.getMonth() - 1, 1).getMonth();
   const ANIO_TRABAJO = new Date(ANIO, HOY.getMonth() - 1, 1).getFullYear();
   const YO = { id: 0, nombre: 'Dueño', dueno: true, montos: true, permisos: {} };
-  let empleados = null, mov = null, movSem = null, asist = null, pagos = null, turnos = null, recibos = null, sugMap = null, sueldos = null, plusHist = null, regHist = null, apTildes = null, vacaciones = null, vacCorr = null, vacManual = null, acuerdoHist = null, cierres = null, reemplazosReg = null, locales = null, empLocal = null, feriados = null, feriadoTrab = null, aguinaldos = null, aguiPagos = null, aguiRecibos = null, pagosCaja = null, cacheMesDatos = null, adelantosReg = null, horasExtraReg = null;
+  let empleados = null, mov = null, movSem = null, asist = null, pagos = null, turnos = null, recibos = null, sugMap = null, sueldos = null, plusHist = null, regHist = null, apTildes = null, vacaciones = null, vacCorr = null, vacManual = null, acuerdoHist = null, cierres = null, reemplazosReg = null, locales = null, empLocal = null, feriados = null, feriadoTrab = null, aguinaldos = null, aguiPagos = null, aguiRecibos = null, pagosCaja = null, adelCajaPend = null, cacheMesDatos = null, adelantosReg = null, horasExtraReg = null;
 
   const SEMANAS_MES = 4;
   const DIAS_LABORALES = 6;
+  const MESES = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
   function horasEntre(desde, hasta) {
     if (!desde || !hasta) return 0;
     const [hd, md] = desde.split(":").map(Number);
@@ -71,7 +72,10 @@ export function crearMotor(hoy: Date = new Date()): any {
   }
   function antesDelInicioSemana(emp, lunes) {
     if (!tieneInicio(emp)) return false;
-    return lunes.getTime() < new Date(emp.vigAnio, emp.vigMes, 1).getTime();
+    const ini = new Date(emp.vigAnio, emp.vigMes, 1);
+    if (lunes.getTime() >= ini.getTime()) return false;
+    const cruza = addDias(lunes, DIAS_LABORALES - 1).getTime() >= ini.getTime();
+    return !(cruza && emp.ingreso && emp.ingreso >= isoDate(lunes));
   }
   function sueldoVigente(emp, anio, mes) {
     const lista = sueldos[emp.id];
@@ -177,6 +181,15 @@ export function crearMotor(hoy: Date = new Date()): any {
     }
     return out.length ? out : [{ emp: empEtapa(emp, 0), et: h[0], tipo: h[0].tipo, desde: ini, hasta: fin }];
   }
+  function empSemana(emp, lunes) {
+    const h = etapasDe(emp);
+    if (!h.length) return emp.tipo === "semanal" ? emp : null;
+    for (const iso of [isoDate(addDias(lunes, 5)), isoDate(lunes)]) {
+      const i = etapaIdx(emp, iso);
+      if (h[i].tipo === "semanal") return empEtapa(emp, i);
+    }
+    return null;
+  }
   function mesExtraRecibo(emp, anio, mes) {
     // La baja primero: aunque sea junio o diciembre, la base se prorratea por los días
     const r0 = emp._real || emp, fin = +r0.activo === 0 && r0.fechaCierre ? r0.fechaCierre : "";
@@ -277,6 +290,10 @@ export function crearMotor(hoy: Date = new Date()): any {
     return horasExtraReg.filter(x => x.empId === emp.id && x.fecha >= lunesISO && x.fecha <= fin && hsxSemanal(emp, x));
   }
   const sumaHoras = (lista) => r2(lista.reduce((s, x) => s + x.horas, 0));
+  function lunesDeAdelanto(fechaISO) {
+    const d = new Date(fechaISO + "T00:00:00");
+    return isoDate(d.getDay() === 0 ? addDias(d, 1) : getLunes(d));
+  }
   const franjasEmp = (emp) => (emp.horaDesde2 && emp.horaHasta2) ? 2 : 1;
   function horasPorDia(emp) {
     let h = 0;
@@ -307,11 +324,13 @@ export function crearMotor(hoy: Date = new Date()): any {
     const viejo = lunes.getFullYear() * 12 + lunes.getMonth() < PROP_DESDE;
     const ing = viejo ? "" : (emp.ingreso || "");
     const fin = !viejo && +emp.activo === 0 && emp.fechaCierre ? emp.fechaCierre : "";
+    // Los días de antes del mes de arranque no (la semana que cruza a ese mes: ver antesDelInicioSemana)
+    const arranque = tieneInicio(emp) ? isoDate(new Date(emp.vigAnio, emp.vigMes, 1)) : "";
     let n = 0;
     for (let i = 0; i < DIAS_LABORALES; i++) {
       const d = addDias(lunes, i), fi = isoDate(d);
       if (anio != null && (d.getFullYear() !== anio || d.getMonth() !== mes)) continue;
-      if ((ing && fi < ing) || (fin && fi > fin)) continue;
+      if ((ing && fi < ing) || (fin && fi > fin) || fi < arranque) continue;
       n++;
     }
     return n;
@@ -713,6 +732,12 @@ export function crearMotor(hoy: Date = new Date()): any {
     return v;
   }
   const cobraPorBanco = (emp, reg) => +emp.banco === 1 && ((reg || emp.registracion || "negro") !== "negro");
+  function motivoNoAplica(emp, anio, mesN) {
+    if (+emp.activo === 0) return emp.fechaCierre ? `liquidado hasta ${emp.fechaCierre}` : "dado de baja";
+    if (antesDelInicioMes(emp, anio, mesN) && emp.vigMes != null && emp.vigAnio != null)
+      return `acuerdo recién desde ${MESES[emp.vigMes]} ${emp.vigAnio}`;
+    return "no aplica";
+  }
   function resumenAPagar(anio, m) {
     const filas = [], faltan = [], sinSueldo = [], semanales = [];
     for (const emp of empleados) {
@@ -757,6 +782,38 @@ export function crearMotor(hoy: Date = new Date()): any {
   const apPagos = (f, anio, m) => (pagosCaja || []).filter(p => p.empId === f.emp.id && p.anio === anio && p.mes === m);
   const apPagado = (f, anio, m) => r2(apPagos(f, anio, m).reduce((s, p) => s + p.monto, 0));
   const cierreDe = (anio, mes) => cierres[`${anio}-${mes}`] || null;
+  const semanaCerrada = (lunes) => { const s = addDias(lunes, 5); return !!(cierreDe(lunes.getFullYear(), lunes.getMonth()) || cierreDe(s.getFullYear(), s.getMonth())); };
+  const TIPOS_ADEL = ["mensual", "porhora", "refuerzo", "semanal", "servicio"];
+  const mesDeFecha = (iso) => { const d = new Date(iso + "T00:00:00"); return { anio: d.getFullYear(), mes: d.getMonth() }; };
+  function destinoAdelanto(emp0, f) {
+    const lunesISO = lunesDeAdelanto(f.fecha), lunes = new Date(lunesISO + "T00:00:00");
+    const empS = tipoEn(emp0, f.fecha) === "semanal" ? empSemana(emp0, lunes) : null;
+    const emp = empS || emp0;
+    if (empS) {
+      const aplica = empCuentaSemana(emp, lunes) && !antesDelInicioSemana(emp, lunes);
+      /* Una semana SIN PAGAR no cuenta en nada: un adelanto ahí no se
+         descontaría ni sumaría al costo (plata que salió y no figura). */
+      const pagada = pagadaSem(lunes, movSem[ks(emp.id, lunesISO)]);
+      const cerrada = semanaCerrada(lunes);
+      const ok = aplica && pagada && !cerrada;
+      const motivo = cerrada ? "esa semana cae en un mes cerrado" : !aplica ? "no liquida esa semana"
+        : !pagada ? (lunes.getTime() > HOY.getTime() ? "esa semana todavía no empezó" : "esa semana está marcada SIN PAGAR en la Liq. semanal") : "";
+      const previos = sumaMontos(adelRegSem(emp.id, lunesISO)) + (+((movSem[ks(emp.id, lunesISO)] || {}).adelantos) || 0);
+      return { semanal: true, empSem: emp, lunesISO, lunes, txt: `Semana del ${fmtDia(lunes)}`, ok, motivo, previos };
+    }
+    const c = costoMensualEmpleado(emp, f.anio, f.mes);
+    const cerrado = !!cierreDe(f.anio, f.mes);
+    return { semanal: false, txt: `${MESES[f.mes]} ${f.anio}`, ok: !!c.cuenta && !cerrado,
+             motivo: cerrado ? "ese mes está cerrado" : c.cuenta ? "" : motivoNoAplica(emp, f.anio, f.mes), previos: c.adelantos || 0, c };
+  }
+  const puedeAdelanto = (e, anio, mes) => TIPOS_ADEL.includes(e.tipo) && regMes(e, anio, mes) !== "blanco";
+  function destinoAdelantoCaja(emp, dia) {
+    const f = { fecha: dia, ...mesDeFecha(dia) };
+    const lun = new Date(lunesDeAdelanto(dia) + "T00:00:00"), sem = tipoEn(emp, dia) === "semanal";
+    if (!puedeAdelanto(emp, sem ? lun.getFullYear() : f.anio, sem ? lun.getMonth() : f.mes)) return { ok: false, f, motivo: "no recibe adelantos (todo en blanco o libre)" };
+    const d = destinoAdelanto(emp, f);
+    return { ok: d.ok, f, d, motivo: d.ok ? "" : d.motivo };
+  }
   const reciboDe = (empId, anio, mes) => recibos.find(r => r.empId === empId && r.anio === anio && r.mes === mes) || null;
   const recibosDelMes = (anio, mes) => recibos.filter(r => r.anio === anio && r.mes === mes);
   let cacheAgui = new Map();
@@ -889,13 +946,14 @@ export function crearMotor(hoy: Date = new Date()): any {
     aguiPagos = (d.aguiPagos || []).map(p => ({ ...p, id: +p.id, empId: +p.empId, anio: +p.anio, sem: +p.sem, monto: +p.monto }));
     aguiRecibos = (d.aguiRecibos || []).map(r => ({ ...r, empId: +r.empId, anio: +r.anio, sem: +r.sem, neto: +r.neto, bruto: +r.bruto, costo: +r.costo }));
     pagosCaja = d.pagosCaja ? d.pagosCaja.map(p => ({ ...p, empId: +p.empId, anio: +p.anio, mes: +p.mes, monto: +p.monto })) : null;
+    adelCajaPend = (d.adelantosCaja || []).map(a => ({ ...a, empId: +a.empId, monto: +a.monto }));
     cacheMesDatos = new Map();
     adelantosReg = (d.adelantos || []).map(a => ({ ...a, empId: +a.empId, monto: +a.monto,
       anio: a.anio == null ? null : +a.anio, mes: a.mes == null ? null : +a.mes, lunes: a.lunes || null }));
     horasExtraReg = (d.horasExtra || []).map(a => ({ ...a, empId: +a.empId, horas: +a.horas,
       anio: a.anio == null ? null : +a.anio, mes: a.mes == null ? null : +a.mes, lunes: a.lunes || null }));
     },
-    totalesMes, cuadroMes, cierreDe, localDeEmp, resumenAPagar, apLeer, apPagado, aguiDeudas,
+    totalesMes, cuadroMes, cierreDe, localDeEmp, resumenAPagar, apLeer, apPagado, aguiDeudas, destinoAdelantoCaja,
     get empleados() { return empleados; },
   };
 }

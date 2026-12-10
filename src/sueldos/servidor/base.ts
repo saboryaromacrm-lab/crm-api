@@ -170,9 +170,16 @@ export async function registrar(db: Db, quien: string, accion: string, det: Reco
   } catch { /* el registro es secundario: la plata ya se guardó */ }
 }
 
-/** Lo ya pagado de aguinaldo a una persona en un semestre, en mano o por banco (agui_pagado). */
+/** Lo ya pagado de aguinaldo a una persona en un semestre, en mano o por banco (agui_pagado). En mano, en el ERP,
+ *  también lo pagado desde la caja (egreso «Sueldos» con ese aguinaldo, 10/12/2026: ver aguiPagosCaja). */
 export async function aguiPagado(db: Db, emp: number, anio: number, sem: number, medio: string): Promise<number> {
-  return round(Number(await db.columna('SELECT COALESCE(SUM(monto), 0) FROM sue_agui_pagos WHERE emp_id = ? AND anio = ? AND semestre = ? AND medio = ?', emp, anio, sem, medio)), 2);
+  const aca = Number(await db.columna('SELECT COALESCE(SUM(monto), 0) FROM sue_agui_pagos WHERE emp_id = ? AND anio = ? AND semestre = ? AND medio = ?', emp, anio, sem, medio));
+  const caja = medio !== 'mano' ? 0 : Number(await db.columna(`SELECT COALESCE(SUM(m.importe), 0)
+    FROM (SELECT personal_id, sueldo_mes, importe, tipo, anulado_en FROM cashflow_movimientos
+          UNION ALL SELECT personal_id, sueldo_mes, importe, tipo, anulado_en FROM caja_movimientos) m
+    JOIN sue_empleados e ON e.personal_id = m.personal_id
+   WHERE e.id = ? AND m.sueldo_mes = ? AND m.tipo = 'egreso' AND m.anulado_en IS NULL`, emp, `${anio}-A${sem}`));
+  return round(aca + caja, 2);
 }
 
 /* ------------------------------------------------------------------ idempotencia (registros_lib.php) */

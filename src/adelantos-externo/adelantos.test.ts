@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { esConceptoAdelanto, esConceptoSueldo } from '../cashflow/conceptos';
-import { empleadoDelMovimiento } from '../personal/personal';
+import { empleadoDelMovimiento, queSePaga } from '../personal/personal';
 import { armarRespuesta, detalleDeMotivo, rangoPedido, type Adelanto } from './adelantos';
 
 test('concepto de adelanto: egreso que dice «adelanto», sin importar tildes ni mayúsculas', () => {
@@ -23,13 +23,24 @@ test('pago de sueldo: pide el empleado y el mes (hasta el actual); el mes va al 
   const sueldos = { nombre: 'Sueldos', tipo: 'egreso' };
   assert.deepEqual(await empleadoDelMovimiento(db, sueldos, 7, 'en mano', '2026-11'),
     { personalId: 7, detalle: 'Karen · sueldo de noviembre 2026 · en mano', sueldoMes: '2026-11' });
-  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', undefined), /de qué mes/);
-  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2026-13'), /de qué mes/);
-  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2999-01'), /de qué mes/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', undefined), /qué se paga/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2026-13'), /qué se paga/);
+  await assert.rejects(empleadoDelMovimiento(db, sueldos, 7, '', '2999-01'), /qué se paga/);
   await assert.rejects(empleadoDelMovimiento(db, sueldos, null, '', '2026-11'), /a qué empleado se le pagó/);
   assert.deepEqual(await empleadoDelMovimiento(db, { nombre: 'Adelantos sueldos', tipo: 'egreso' }, 7, '', '2026-11'),
     { personalId: 7, detalle: 'Karen', sueldoMes: null }, 'el adelanto no lleva mes');
   assert.deepEqual(await empleadoDelMovimiento(db, { nombre: 'Luz', tipo: 'egreso' }, 7, 'x', '2026-11'), { personalId: null, detalle: 'x', sueldoMes: null });
+});
+
+test('aguinaldo desde la caja (10/12/2026): el semestre, desde su mes de pago', () => {
+  assert.equal(queSePaga('2026-A2', '2026-12'), 'aguinaldo 2º semestre 2026');
+  assert.equal(queSePaga('2026-A2', '2026-11'), null, 'el 2º semestre se paga desde diciembre');
+  assert.equal(queSePaga('2027-A1', '2027-06'), 'aguinaldo 1º semestre 2027');
+  assert.equal(queSePaga('2027-A1', '2027-05'), null);
+  assert.equal(queSePaga('2026-A2', '2027-01'), 'aguinaldo 2º semestre 2026', 'pagado tarde');
+  assert.equal(queSePaga('2026-A3', '2026-12'), null);
+  assert.equal(queSePaga('2026-11', '2026-12'), 'sueldo de noviembre 2026');
+  assert.equal(queSePaga('2027-01', '2026-12'), null);
 });
 
 test('el período: sin fechas el mes en curso; mal o al revés, error', () => {

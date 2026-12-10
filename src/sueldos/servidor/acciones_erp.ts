@@ -11,7 +11,8 @@
  *    dar un adelanto en la caja): al guardarla se enlaza al del mismo nombre que no tenga ficha o se crea, y sigue su
  *    nombre y su baja; borrada, se lo desactiva. Al personal que es un usuario del ERP no se le toca nada.
  *  - list trae además pagosCaja: los pagos de sueldo de la caja (egreso «Sueldos» con el empleado y el mes, en la caja
- *    central o la de un local, sin anular). A pagar los cuenta como pagado y tilda solo el sobre pagado completo.
+ *    central o la de un local, sin anular). A pagar los cuenta como pagado y tilda solo el sobre pagado completo. Y, en
+ *    aguiPagos, los pagos de aguinaldo de la caja (el mismo egreso con «Aguinaldo …» en vez del mes): ver aguiPagosCaja.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { permisosLimpios, registrar, Respuesta, type Ctx } from './base';
@@ -86,21 +87,48 @@ export const ACCIONES_ERP: Record<string, Accion> = {
   },
 };
 
-/** Los pagos de sueldo de la caja, por ficha (ver arriba). `mes` va de 0 a 11, como en la pantalla. */
-export async function pagosCaja(db: Db) {
+/**
+ * Los egresos «Sueldos» de la caja (central o de un local, sin anular) cuyo `sueldo_mes` cumple `filtro` (una regex de
+ * Postgres), con la ficha de su empleado. `id` negativo y único: −(2·id) los de un local, −(2·id + 1) los del Cash Flow.
+ */
+async function egresosSueldo(db: Db, filtro: string) {
   const Z = `'America/Argentina/Buenos_Aires'`;
   const filas = await db.filas(`
-    SELECT e.id AS emp, m.sueldo_mes, to_char(m.fecha AT TIME ZONE ${Z}, 'YYYY-MM-DD') AS dia, m.importe, 'Caja central (Cash Flow)' AS lugar, u.nombre AS usuario
+    SELECT -(2 * m.id + 1) AS id, e.id AS emp, m.sueldo_mes, to_char(m.fecha AT TIME ZONE ${Z}, 'YYYY-MM-DD') AS dia, m.importe, 'Caja central (Cash Flow)' AS lugar, u.nombre AS usuario
       FROM cashflow_movimientos m JOIN sue_empleados e ON e.personal_id = m.personal_id LEFT JOIN usuarios u ON u.id = m.usuario_id
-     WHERE m.sueldo_mes IS NOT NULL AND m.tipo = 'egreso' AND m.anulado_en IS NULL
+     WHERE m.sueldo_mes ~ '${filtro}' AND m.tipo = 'egreso' AND m.anulado_en IS NULL
     UNION ALL
-    SELECT e.id, m.sueldo_mes, to_char(m.fecha AT TIME ZONE ${Z}, 'YYYY-MM-DD'), m.importe, s.nombre, u.nombre
+    SELECT -(2 * m.id), e.id, m.sueldo_mes, to_char(m.fecha AT TIME ZONE ${Z}, 'YYYY-MM-DD'), m.importe, s.nombre, u.nombre
       FROM caja_movimientos m JOIN sue_empleados e ON e.personal_id = m.personal_id JOIN caja_sesiones cs ON cs.id = m.caja_sesion_id
       JOIN sucursales s ON s.id = cs.sucursal_id LEFT JOIN usuarios u ON u.id = m.usuario_id
-     WHERE m.sueldo_mes IS NOT NULL AND m.tipo = 'egreso' AND m.anulado_en IS NULL
-    ORDER BY 3`);
-  return filas.map((f) => ({ empId: Number(f.emp), anio: Number(String(f.sueldo_mes).slice(0, 4)), mes: Number(String(f.sueldo_mes).slice(5, 7)) - 1,
-    dia: String(f.dia), monto: round(Number(f.importe), 2), lugar: String(f.lugar), cargadoPor: strval(f.usuario ?? '') }));
+     WHERE m.sueldo_mes ~ '${filtro}' AND m.tipo = 'egreso' AND m.anulado_en IS NULL
+    ORDER BY 4, 1 DESC`);
+  return filas.map((f) => ({ id: Number(f.id), empId: Number(f.emp), clave: String(f.sueldo_mes), dia: String(f.dia),
+    monto: round(Number(f.importe), 2), lugar: String(f.lugar), cargadoPor: strval(f.usuario ?? '') }));
+}
+
+/** Los pagos de sueldo de la caja, por ficha (ver arriba). `mes` va de 0 a 11, como en la pantalla. */
+export async function pagosCaja(db: Db) {
+  return (await egresosSueldo(db, '^[0-9]{4}-[0-9]{2}$')).map((f) => ({ empId: f.empId, anio: Number(f.clave.slice(0, 4)),
+    mes: Number(f.clave.slice(5, 7)) - 1, dia: f.dia, monto: f.monto, lugar: f.lugar, cargadoPor: f.cargadoPor }));
+}
+
+/**
+ * Los pagos de AGUINALDO de la caja (10/12/2026, auditoría): egreso «Sueldos» con «Aguinaldo 1º/2º semestre» en lo
+ * que se paga (`sueldo_mes` 'AAAA-A1' / 'AAAA-A2'). Van a 🎁 Aguinaldo como pagados en mano, igual que uno cargado
+ * ahí: con el id negativo de la caja y `caja` (dónde se pagó), porque no están en sue_agui_pagos y se anulan en la caja.
+ * Antes no había cómo: pagado como sueldo se descontaba del sobre del mes y, anotado además en 🎁, se restaba dos veces.
+ */
+export async function aguiPagosCaja(db: Db) {
+  return (await egresosSueldo(db, '^[0-9]{4}-A[12]$')).map((f) => ({ id: f.id, empId: f.empId, anio: Number(f.clave.slice(0, 4)),
+    sem: Number(f.clave.slice(6)), medio: 'mano', fecha: f.dia, monto: f.monto,
+    quien: [f.cargadoPor, f.lugar].filter(Boolean).join(' · '), caja: f.lugar }));
+}
+
+/** Los datos de Sueldos con lo que les suma la caja del ERP: los pagos de sueldo (`pagosCaja`) y los de aguinaldo (en `aguiPagos`). */
+export async function conLaCaja<T extends { aguiPagos: any[] }>(db: Db, d: T) {
+  const pagos = await pagosCaja(db), agui = await aguiPagosCaja(db);
+  return { ...d, pagosCaja: pagos, aguiPagos: [...d.aguiPagos, ...agui].sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)) || a.id - b.id) };
 }
 
 /** La ficha → su empleado en el personal del ERP (ver arriba). */

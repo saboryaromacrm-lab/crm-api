@@ -230,7 +230,7 @@ export class ResultadosService {
         planilla: { empleados: cat.empleados.length, bienes: cat.bienes.length },
         /* Para abrir «Sueldos y cargas» por empleado (4/11/2026): sin los sueldos, que ya van en cada mes. */
         empleados: cat.empleados.map((e: any) => ({ id: e.id, nombre: e.nombre, sucursalId: e.sucursalId, reparto: e.reparto ?? null, aguinaldo: e.aguinaldo !== false })),
-        /* Los de Sueldos (desde diciembre 2026): «Sueldos y cargas» se abre por `s<id de la ficha>`. */
+        /* Los de Sueldos (desde octubre 2026): «Sueldos y cargas» se abre por `s<id de la ficha>`. */
         fichas: Object.fromEntries([...sueldos.values()].flatMap((m) => m.personas.map((p) => [p.clave, p.nombre]))),
         meses: conIva,
         objetivos,
@@ -260,10 +260,14 @@ export class ResultadosService {
     if (sinCosto > 0) {
       out.push({ tono: 'warn', texto: `${sinCosto} renglón(es) vendidos sin costo cargado (${pesos(suma((m) => m.total.hechos.ventaSinCosto))} de venta): su costo no está en el costo de la mercadería vendida y el margen sale de más.` });
     }
-    if (!cat.empleados.length && meses.some((m) => m.origen.sueldos === 'gastos' || m.origen.sueldos === 'nada')) {
-      out.push({ tono: 'warn', texto: meses.some((m) => m.origen.sueldos === 'gastos')
-        ? 'No hay empleados cargados: los sueldos salen de lo cargado en el rubro Sueldos de Gastos (sin aguinaldo proporcional). Cargalos en Gerencia › Gastos fijos y sueldos › Sueldos.'
-        : 'No hay sueldos: ni empleados cargados ni gastos en el rubro Sueldos. El resultado sale mejor de lo que es. Cargalos en Gerencia › Gastos fijos y sueldos › Sueldos.' });
+    /* Los meses sin sueldos de Sueldos ni de la planilla. Solo los que vendieron (10/12/2026): un mes sin ventas de antes
+       de arrancar no tiene sueldos que faltar, y el aviso salía igual aunque Sueldos ya cubriera los meses mirados. */
+    const sinSueldos = meses.filter((m) => (m.origen.sueldos === 'gastos' || m.origen.sueldos === 'nada') && m.total.hechos.ventasLista > 0);
+    if (!cat.empleados.length && sinSueldos.length) {
+      const cuales = sinSueldos.map((m) => m.mes.split('-').reverse().join('/')).join(', ');
+      out.push({ tono: 'warn', texto: sinSueldos.some((m) => m.origen.sueldos === 'gastos')
+        ? `En ${cuales}, los sueldos salen de lo cargado en el rubro Sueldos de Gastos (sin aguinaldo proporcional): Resultados toma Sueldos desde octubre 2026.`
+        : `En ${cuales} no hay sueldos (Resultados toma Sueldos desde octubre 2026, y no hay planilla ni gastos en el rubro Sueldos): el resultado de esos meses sale mejor de lo que es. Se cargan en Gerencia › Gastos fijos y sueldos › Sueldos.` });
     }
     /* Los gastos fijos que todavía no se cargaron (0216): cuentan con su estimado. */
     const estimados = new Map<number, { nombre: string; importe: number }>();

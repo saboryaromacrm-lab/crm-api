@@ -1,7 +1,8 @@
 /**
  * SUELDOS PARA EL RESTO DEL ERP (Resultados y «Dónde está mi plata»), sacados del motor: las cuentas de la pantalla
- * de Sueldos copiadas tal cual (motor.ts). Desde INICIO, el primer mes liquidado en el ERP (lo de antes sigue como
- * estaba: la planilla de empleados de Resultados o lo cargado en el rubro de sueldos).
+ * de Sueldos copiadas tal cual (motor.ts). El costo, desde COSTO_DESDE: el primer mes que el ERP vendió
+ * (lo de antes sigue como estaba: la planilla de empleados de Resultados o lo cargado en el rubro de sueldos). La
+ * deuda, desde INICIO: el primer mes que se paga desde la caja del ERP (los de antes se pagaron con la app).
  *
  *  · Costo del mes (Resultados): el «Costo total» de Sueldos › Resumen, persona por persona: lo que cobra (en negro
  *    + el neto del recibo), las cargas del recibo y la parte del aguinaldo de ese mes (la asignada en 🎁 Aguinaldo
@@ -17,10 +18,18 @@ import type { Pool, PoolClient } from 'pg';
 import { Db } from './db';
 import { leerTodo } from './datos';
 import { crearMotor } from './motor';
-import { pagosCaja } from './servidor/acciones_erp';
+import { conLaCaja } from './servidor/acciones_erp';
+import { traerAdelantosDeLaCaja } from './adelantos_caja';
 
-/** El primer mes de sueldos liquidado en el ERP ('AAAA-MM'). */
+/** El primer mes que se paga desde la caja del ERP ('AAAA-MM'): de acá en adelante se cuenta lo que se les debe. */
 export const INICIO = '2026-12';
+/**
+ * El primer mes que Resultados toma de Sueldos ('AAAA-MM'): octubre 2026, el primero que vendió el ERP (arrancó el
+ * 1/10). Auditoría del 10/12/2026: con diciembre, octubre y noviembre quedaban sin sueldos en Resultados (la planilla
+ * de empleados y el rubro estaban vacíos) y el aguinaldo de esos meses no llegaba nunca. Septiembre no: Sueldos lo
+ * liquidó, pero sus ventas no están en el ERP, y sus sueldos solos lo mostraban como una pérdida de $16 M sin ventas.
+ */
+export const COSTO_DESDE = '2026-10';
 
 const norm = (s: unknown) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').trim().toLowerCase();
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -46,7 +55,7 @@ async function sucursalesDeLocales(c: PoolClient): Promise<Map<number, number | 
 /** Todos los datos de Sueldos, como los recibe la pantalla. */
 async function datosSueldos(c: Pool | PoolClient) {
   const db = new Db(c);
-  return JSON.parse(JSON.stringify({ ...(await leerTodo(db)), pagosCaja: await pagosCaja(db) }));
+  return JSON.parse(JSON.stringify(await conLaCaja(db, await leerTodo(db))));
 }
 
 /** Un motor con esos datos. `hoy` 'AAAA-MM-DD'. */
@@ -64,7 +73,7 @@ export type SueldoPersona = { clave: string; nombre: string; sucursalId: number 
 export type SueldosMes = { personas: SueldoPersona[]; sinRecibo: string[]; estimados: string[] };
 
 /**
- * El costo de sueldos de cada mes pedido desde INICIO ('AAAA-MM' → personas con su sucursal). Los meses de antes no
+ * El costo de sueldos de cada mes pedido desde COSTO_DESDE ('AAAA-MM' → personas con su sucursal). Los meses de antes no
  * vienen. El mes en curso va ENTERO (como lo va a liquidar Sueldos con lo cargado hoy): Resultados lo toma por los
  * días que pasaron, como hacía con la planilla, salvo lo que ya es de hasta hoy (`real`). A quien le falta el recibo
  * de un mes sin cerrar (mixtos y en blanco) se le estima con su último recibo: el mismo neto y costo en ese mes, y
@@ -72,7 +81,7 @@ export type SueldosMes = { personas: SueldoPersona[]; sinRecibo: string[]; estim
  */
 export async function costoSueldos(c: PoolClient, meses: string[], hoy: string): Promise<Map<string, SueldosMes>> {
   const out = new Map<string, SueldosMes>();
-  const pedidos = meses.filter((m) => m >= INICIO);
+  const pedidos = meses.filter((m) => m >= COSTO_DESDE);
   if (!pedidos.length) return out;
   // Para el motor un mes terminó cuando su «hoy» ya está en el mes siguiente: con el día 1 del mes siguiente al
   // último pedido, todos van enteros. Los meses ya terminados dan lo mismo con cualquier «hoy» posterior.
@@ -126,6 +135,9 @@ export async function costoSueldos(c: PoolClient, meses: string[], hoy: string):
  * terminados de quien no tiene el recibo o el sueldo cargado van en `sinLiquidar`: no se sabe cuánto se le debe.
  */
 export async function deudaSueldos(c: Pool | PoolClient, hoy: string) {
+  // Los adelantos de la caja entran solos (adelantos_caja.ts): sin ellos, lo que se les debe sale de más
+  const adelantosSinEntrar = 'release' in c ? [] : await traerAdelantosDeLaCaja(c as Pool, hoy)
+    .catch((e) => { console.error('Sueldos: no se pudieron traer los adelantos de la caja', e); return []; });
   const motor = await motorCon(c, hoy);
   const porPersona = new Map<number, { nombre: string; sueldo: number; aguinaldo: number }>();
   const de = (e: { id: number; nombre: string }) => {
@@ -148,5 +160,5 @@ export async function deudaSueldos(c: Pool | PoolClient, hoy: string) {
     .filter((p) => p.total >= 1)
     .sort((a, b) => b.total - a.total || a.nombre.localeCompare(b.nombre));
   const sueldos = personas.reduce((t, p) => t + p.sueldo, 0), aguinaldos = personas.reduce((t, p) => t + p.aguinaldo, 0);
-  return { personas, sinLiquidar, sueldos, aguinaldos, total: sueldos + aguinaldos };
+  return { personas, sinLiquidar, adelantosSinEntrar, sueldos, aguinaldos, total: sueldos + aguinaldos };
 }

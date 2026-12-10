@@ -642,15 +642,23 @@ export const ACCIONES_FICHAS: Record<string, Accion> = {
     ctx.out({ ok: true, borrados: n });
   },
 
-  /* ---- Borrar UN adelanto registrado ---- */
+  /* ---- Borrar UN adelanto registrado. En el ERP (10/12/2026), uno que vino de la caja queda descartado: si no, el
+     servidor lo vuelve a traer solo mientras siga en la caja (adelantos_caja.ts). ---- */
   delete_adelanto: async (ctx) => {
     const b = ctx.body();
-    const row: any = await ctx.db.fila('SELECT emp_id AS "empId", fecha, monto::text AS monto, anio, mes, lunes FROM sue_adelantos WHERE id = ?', intval(b.id ?? 0));
+    const row: any = await ctx.db.fila('SELECT emp_id AS "empId", fecha, monto::text AS monto, anio, mes, lunes, ext_id FROM sue_adelantos WHERE id = ?', intval(b.id ?? 0));
+    let ext: string | null = null;
     if (row) {
       if (row.lunes ? await ctx.semanaCerrada(row.lunes) : await ctx.mesCerrado(intval(row.anio), intval(row.mes))) ctx.out(MES_CERRADO);
-      ctx.logExtra = { empId: intval(row.empId), borrado: row };
+      ext = row.ext_id === null ? null : String(row.ext_id);
+      delete row.ext_id;
+      ctx.logExtra = { empId: intval(row.empId), borrado: row, ...(ext ? { extId: ext } : {}) };
     }
-    const n = await ctx.db.ejecutar('DELETE FROM sue_adelantos WHERE id = ?', intval(b.id ?? 0));
+    const n = await ctx.tx(async () => {
+      const n = await ctx.db.ejecutar('DELETE FROM sue_adelantos WHERE id = ?', intval(b.id ?? 0));
+      if (n && ext) await ctx.db.ejecutar('INSERT INTO sue_adelantos_descartados (ext_id, quien) VALUES (?, ?) ON CONFLICT (ext_id) DO NOTHING', ext, ctx.quienSoy());
+      return n;
+    });
     ctx.out({ ok: true, borrados: n });
   },
 

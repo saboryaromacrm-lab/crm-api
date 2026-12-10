@@ -47,8 +47,9 @@ export async function empleadosConFicha(db: Pick<Database, 'execute'>, id?: numb
 /**
  * El empleado del movimiento. Con un concepto de adelanto o de pago de sueldo es
  * obligatorio y su nombre va adelante del detalle; el pago de sueldo, además, con
- * el mes que se paga ('AAAA-MM', hasta el mes en curso). Con cualquier otro
- * concepto no se guardan.
+ * lo que se paga: el sueldo de un mes ('AAAA-MM', hasta el mes en curso) o, desde el
+ * 10/12/2026, el aguinaldo de un semestre ('AAAA-A1' / 'AAAA-A2', desde su mes de pago:
+ * junio o diciembre). Con cualquier otro concepto no se guardan.
  */
 export async function empleadoDelMovimiento(
   db: Pick<Database, 'execute'>, c: { nombre: string; tipo: string }, personalId: unknown, detalle: string, sueldoMes?: unknown,
@@ -60,10 +61,21 @@ export async function empleadoDelMovimiento(
   if (!e) throw new BadRequestException(sueldo ? `«${c.nombre}» es un pago de sueldo: elegí a qué empleado se le pagó (de los que tienen ficha en Sueldos).` : `«${c.nombre}» es un adelanto de sueldo: elegí a qué empleado se le dio.`);
   if (!sueldo) return { personalId: e.id, detalle: detalle ? `${e.nombre} · ${detalle}` : e.nombre, sueldoMes: null };
   const mes = String(sueldoMes ?? '');
-  const hoy = new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Argentina/Buenos_Aires' }).slice(0, 7);
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(mes) || mes > hoy) throw new BadRequestException(`«${c.nombre}» es un pago de sueldo: elegí de qué mes es.`);
-  const de = `sueldo de ${MESES[Number(mes.slice(5, 7)) - 1]} ${mes.slice(0, 4)}`;
+  const de = queSePaga(mes, new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Argentina/Buenos_Aires' }).slice(0, 7));
+  if (!de) throw new BadRequestException(`«${c.nombre}» es un pago de sueldo: elegí qué se paga (el sueldo de qué mes o el aguinaldo).`);
   return { personalId: e.id, detalle: [e.nombre, de, detalle].filter(Boolean).join(' · '), sueldoMes: mes };
+}
+
+/**
+ * Lo que dice `sueldo_mes` de un pago de sueldo, en palabras («sueldo de noviembre 2026», «aguinaldo 2º semestre
+ * 2026»), o null si no vale con `hoy` ('AAAA-MM'): un mes después del actual, o un aguinaldo antes de su mes de pago.
+ */
+export function queSePaga(valor: string, hoy: string): string | null {
+  const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(valor);
+  if (m) return valor > hoy ? null : `sueldo de ${MESES[Number(m[2]) - 1]} ${m[1]}`;
+  const a = /^(\d{4})-A([12])$/.exec(valor);
+  if (a && `${a[1]}-${a[2] === '1' ? '06' : '12'}` <= hoy) return `aguinaldo ${a[2] === '1' ? '1º' : '2º'} semestre ${a[1]}`;
+  return null;
 }
 
 /** Marca (o desmarca) a un usuario del ERP como empleado: su fila del personal se crea o se activa/desactiva. */

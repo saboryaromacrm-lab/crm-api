@@ -12,7 +12,9 @@ import { ACCIONES_FICHAS } from './acciones_fichas';
 import { ACCIONES_AGUINALDO } from './acciones_aguinaldo';
 import { ACCIONES_FERIADOS } from './acciones_feriados';
 import { ACCIONES_RECIBOS } from './acciones_recibos';
-import { ACCIONES_ERP, PERMISO_ERP, conPersonalErp, pagosCaja } from './acciones_erp';
+import { ACCIONES_ERP, PERMISO_ERP, conLaCaja, conPersonalErp } from './acciones_erp';
+import { hoyAR } from './php';
+import { traerAdelantosDeLaCaja } from '../adelantos_caja';
 
 export type Accion = (ctx: Ctx) => Promise<void>;
 
@@ -77,7 +79,7 @@ export function filtrarParaUsuario(d: any, u: Usuario): any {
     for (const c of ['mov', 'movSem', 'sueldos', 'plusHist', 'sug', 'apTildes']) d[c] = {};
     // Las etapas sin plata: el tipo y las fechas sí (dicen en qué liquidación aparece cada uno)
     for (const l of Object.values<any[]>(d.acuerdoHist)) for (const x of l) { x.monto = null; x.valorHora = null; }
-    for (const c of ['recibos', 'adelantos', 'aguinaldos', 'aguiPagos', 'aguiRecibos', 'pagosCaja']) d[c] = [];
+    for (const c of ['recibos', 'adelantos', 'aguinaldos', 'aguiPagos', 'aguiRecibos', 'pagosCaja', 'adelantosCaja']) d[c] = [];
     for (const c of Object.values<any>(d.cierres)) delete c.foto;
     if (nivelDe(u, 'pagoslibres') < 1) d.pagos = [];
   }
@@ -88,7 +90,10 @@ const ACCIONES: Record<string, Accion> = {
   /* ---- Traer TODO el estado ---- */
   list: async (ctx) => {
     const yo = ctx.yo;
-    const d = filtrarParaUsuario({ ...(await leerTodo(ctx.db)), pagosCaja: await pagosCaja(ctx.db) }, yo);
+    // ERP: los adelantos de la caja entran solos antes de leer (adelantos_caja.ts). Si falla, Sueldos abre igual.
+    const adelantosCaja = await traerAdelantosDeLaCaja(ctx.pool, hoyAR())
+      .catch((e) => { console.error('Sueldos: no se pudieron traer los adelantos de la caja', e); return []; });
+    const d = filtrarParaUsuario({ ...(await conLaCaja(ctx.db, await leerTodo(ctx.db))), adelantosCaja }, yo);
     // Quién soy y qué puedo: el front arma el menú y los permisos con esto (el servidor igual controla todo)
     d.yo = { id: yo.id, nombre: yo.nombre, dueno: !!yo.dueno, montos: !!yo.montos, permisos: yo.permisos };
     d.secciones = Object.fromEntries(Object.entries(SECCIONES).map(([k, x]) => [k, { nombre: x[0], montos: x[1], niveles: x[2] }]));

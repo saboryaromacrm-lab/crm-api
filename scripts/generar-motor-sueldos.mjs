@@ -13,8 +13,8 @@ const aca = path.dirname(fileURLToPath(import.meta.url));
 const ORIGEN = path.resolve(aca, '../../crm-dashboard/public/sueldos-pantallas/assets/js/app.js');
 const DESTINO = path.resolve(aca, '../src/sueldos/motor.ts');
 
-/** Lo que usan Resultados y la deuda. Lo que estas usan entra solo. */
-const RAICES = ['totalesMes', 'cuadroMes', 'cierreDe', 'localDeEmp', 'resumenAPagar', 'apLeer', 'apPagado', 'aguiDeudas'];
+/** Lo que usan Resultados, la deuda y los adelantos de la caja (adelantos_caja.ts). Lo que estas usan entra solo. */
+const RAICES = ['totalesMes', 'cuadroMes', 'cierreDe', 'localDeEmp', 'resumenAPagar', 'apLeer', 'apPagado', 'aguiDeudas', 'destinoAdelantoCaja'];
 /** Lo pone el motor (el día de hoy y los datos), no se copia. */
 const DEL_MOTOR = new Set(['HOY', 'ANIO', 'MES_TRABAJO', 'ANIO_TRABAJO', 'YO']);
 /** Si una cuenta llega a una de estas es que toca la pantalla: no puede ir al motor. */
