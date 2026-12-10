@@ -249,7 +249,8 @@ export class ConciliacionMpService implements OnModuleInit, OnModuleDestroy {
     const medios = sql.join(MEDIOS_ELECTRONICOS.map((m) => sql`${m}`), sql`, `);
     const r: any = await this.db.execute(sql`
       select 'v' || vp.id as clave, 'venta' as origen, v.id as doc_id, v.fecha, to_char(v.fecha at time zone ${ZONA}, 'YYYY-MM-DD') as dia,
-        vp.importe, vp.medio::text as medio, vp.referencia, v.sucursal_id, s.nombre as sucursal, v.tipo::text as tipo_doc,
+        -- Lo que entró a Mercado Pago es lo TRANSFERIDO (0258): con vuelto en efectivo, importe + vuelto.
+        vp.importe + vp.vuelto as importe, vp.medio::text as medio, vp.referencia, v.sucursal_id, s.nombre as sucursal, v.tipo::text as tipo_doc,
         v.punto_venta, v.numero, cl.nombre as cliente, u.nombre as cajero, v.caja_sesion_id as turno,
         v.estado in ('confirmada', 'pendiente_cae') as vigente, ce.conciliacion_id, ce.medio_anterior::text as medio_anterior
       from venta_pagos vp

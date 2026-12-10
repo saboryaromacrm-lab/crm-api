@@ -2221,6 +2221,8 @@ export const cajaMovimientos = pgTable('caja_movimientos', {
   personalId: integer('personal_id').references((): AnyPgColumn => personal.id, { onDelete: 'restrict' }),
   /** 0254: el mes de sueldo que se paga ('AAAA-MM'), con el concepto de sueldo (Sueldos › A pagar lo cuenta). */
   sueldoMes: text('sueldo_mes'),
+  /** 0258: el vuelto en efectivo de una transferencia de más: el renglón de la venta que lo originó (muere con ella). */
+  ventaPagoId: integer('venta_pago_id').references((): AnyPgColumn => ventaPagos.id, { onDelete: 'restrict' }),
 }, (t) => ({
   ixSesion: index('ix_caja_mov_sesion').on(t.cajaSesionId),
 }));
@@ -2626,6 +2628,14 @@ export const ventaPagos = pgTable('venta_pagos', {
   recargo: doublePrecision('recargo').notNull().default(0),
   /** Medio `nota_credito` (0236): la nota de crédito del cambio que paga esta parte. */
   ncVentaId: integer('nc_venta_id').references(() => ventas.id, { onDelete: 'restrict' }),
+  /**
+   * VUELTO EN EFECTIVO DE UNA TRANSFERENCIA (0258): lo que el cliente transfirió
+   * DE MÁS por este renglón y la caja le devolvió en efectivo. `importe` sigue
+   * siendo lo que paga de la venta; lo transferido es `importe + vuelto`. Solo
+   * en «Transferencia» y «Transf. a proveedor»; el egreso del cajón es el
+   * `caja_movimientos` con este `venta_pago_id`.
+   */
+  vuelto: doublePrecision('vuelto').notNull().default(0),
 }, (t) => ({
   ixVenta: index('ix_venta_pagos_venta').on(t.ventaId),
   ixNc: index('ix_venta_pagos_nc').on(t.ncVentaId).where(sql`${t.ncVentaId} is not null`),

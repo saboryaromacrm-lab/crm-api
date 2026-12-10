@@ -25,9 +25,10 @@ import {
   ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString,
   Matches, Max, MaxLength, Min, ValidateNested,
 } from 'class-validator';
-import { and, desc, eq, gte, ilike, inArray, lte, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, isNull, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { mpDeLosRenglones, type CobroQr, type FilaAtado } from './mp-del-pago';
+import { errorDeVuelto, motivoVuelto, transferidoDe, vueltoDe } from './vuelto';
 import { listarNotasCredito } from './notas-credito';
 import {
   cambiosConSaldo, COMO_DEVOLVER, DEVOLUCIONES, saldoDelCambio, soloEfectivo,
@@ -595,6 +596,14 @@ class VentaPagoDto {
   @IsOptional() @IsInt() cuentaDisponibleId?: number;
   /** El cliente YA le transfirió a esa cuenta más de lo que le faltaba (21/11/2026): entra entero. */
   @IsOptional() @IsBoolean() deMas?: boolean;
+  /**
+   * VUELTO EN EFECTIVO DE UNA TRANSFERENCIA (0258): el cliente transfirió MÁS
+   * que lo que paga este renglón y la caja le devolvió la diferencia en
+   * efectivo. `importe` sigue siendo lo que paga de la venta; lo transferido es
+   * importe + vuelto. Solo «Transferencia» y «Transf. a proveedor», al contado y
+   * con el turno de caja abierto (el vuelto sale del cajón). Ver `vuelto.ts`.
+   */
+  @IsOptional() @IsNumber() @Min(0) @Max(100_000_000) vuelto?: number;
   /** La nota de crédito del cambio, cuando el medio es 'nota_credito' (0236). */
   @IsOptional() @IsInt() ncVentaId?: number;
 }
@@ -3076,6 +3085,10 @@ export class VentasService {
 
   /** Al contado los pagos cubren el total exacto; en cta. cte. no hay pagos. */
   private validarPagos(condicionPago: string, pagos: VentaPagoDto[], total: number) {
+    /* El vuelto se mira ANTES de descartar los renglones en 0: uno con vuelto y
+     * sin importe se perdería callado, y ese efectivo ya salió del cajón. */
+    const sinVuelto = errorDeVuelto(pagos ?? [], condicionPago, (m) => NOMBRE_MEDIO[m] ?? m);
+    if (sinVuelto) throw new BadRequestException(sinVuelto);
     const validos = (pagos ?? []).filter((p) => Number(p.importe) > 0);
     if (condicionPago === 'contado') {
       if (!validos.length) throw new BadRequestException('Indicá con qué se paga la venta.');
@@ -3108,12 +3121,13 @@ export class VentasService {
    */
   private async insertarPagos(
     tx: any, ventaId: number, pagos: VentaPagoDto[],
-    ctx: ContextoCobro,
+    ctx: ContextoCobro & { turnoId: number | null },
   ) {
     if (!pagos.length) return;
     const filas = await tx.insert(ventaPagos).values(pagos.map((p) => ({
       ventaId, medio: p.medio, importe: money(p.importe), referencia: p.referencia ?? '',
       ncVentaId: p.ncVentaId ?? null,
+      vuelto: vueltoDe(p),
       /* El plan y su recargo quedan CONGELADOS en el pago (0100): cambiar el %
        * en configuración mañana no puede mover lo que ya se cobró. Es lo que
        * hace que "cuánto me llevó la financiación" se responda sumando, sin
@@ -3121,10 +3135,47 @@ export class VentasService {
       cuotas: p.cuotas ?? null,
       recargo: money((p as any).recargo ?? 0),
     }))).returning({ id: ventaPagos.id });
+    /* A la cuenta disponible va lo TRANSFERIDO (0258: importe + vuelto), que es
+     * lo que de verdad le llegó. Con vuelto la plata ya está ahí: puede pasarse
+     * de lo que le faltaba, como con «ya le transfirió de más». */
     const tercerizados = pagos
-      .map((p, i) => ({ cuentaDisponibleId: p.cuentaDisponibleId!, importe: money(p.importe), ventaPagoId: filas[i].id, medio: p.medio, deMas: p.deMas === true }))
+      .map((p, i) => ({
+        cuentaDisponibleId: p.cuentaDisponibleId!, importe: transferidoDe(p), ventaPagoId: filas[i].id, medio: p.medio,
+        deMas: p.deMas === true || vueltoDe(p) > 0,
+      }))
       .filter((p) => p.medio === 'transferencia_proveedor');
     if (tercerizados.length) await this.ctasDisp.registrarDeVenta(tx, tercerizados, ctx);
+    await this.sacarVueltos(tx, pagos.map((p, i) => ({ ventaPagoId: filas[i].id, importe: money(p.importe), vuelto: vueltoDe(p) })), ctx);
+  }
+
+  /**
+   * EL VUELTO DE UNA TRANSFERENCIA SALE DEL CAJÓN (0258). Un egreso del turno
+   * por cada renglón con vuelto, atado a su renglón: el arqueo, el cierre, la
+   * conciliación de cajas y «¿Dónde está mi plata?» ya cuentan los egresos, así
+   * que nadie tiene que acordarse de restarlo aparte. Muere con la venta (ver
+   * `anular`). Con el turno candado y abierto: ese efectivo salió de un cajón y
+   * tiene que estar en su arqueo.
+   */
+  private async sacarVueltos(
+    tx: any, filas: { ventaPagoId: number; importe: number; vuelto: number }[], ctx: ContextoCobro & { turnoId: number | null },
+  ) {
+    const conVuelto = filas.filter((f) => f.vuelto > 0);
+    if (!conVuelto.length) return;
+    if (!ctx.turnoId) {
+      throw new BadRequestException(
+        'El vuelto en efectivo sale del cajón, y esta venta no está en ningún turno de caja abierto. '
+        + 'Abrí la caja para cobrarla con vuelto, o cargá la transferencia solo por lo que paga la venta.',
+      );
+    }
+    const [sesion] = await tx.select().from(cajaSesiones).where(eq(cajaSesiones.id, ctx.turnoId)).limit(1).for('update');
+    if (!sesion || sesion.estado !== 'abierta') {
+      throw new BadRequestException('El turno de caja se cerró: el vuelto en efectivo no tiene de qué cajón salir. Abrí el turno nuevo y volvé a cobrar.');
+    }
+    await tx.insert(cajaMovimientos).values(conVuelto.map((f) => ({
+      cajaSesionId: ctx.turnoId!, tipo: 'egreso' as const, importe: f.vuelto,
+      motivo: motivoVuelto(ctx.documento, ctx.clienteNombre, f.importe, f.vuelto),
+      usuarioId: ctx.usuarioId ?? null, ventaPagoId: f.ventaPagoId,
+    })));
   }
 
   /* ---------------------- Facturación electrónica ---------------------- */
@@ -4111,7 +4162,7 @@ export class VentasService {
       await this.insertarPagos(tx, v.id, pagos, {
         sucursalId, usuarioId: autor ?? dto.usuarioId,
         documento: `Venta ${puntoVentaFinal}-${String(numero).padStart(8, '0')}`, clienteNombre: cliente.nombre,
-        totalOperacion: tot.total,
+        totalOperacion: tot.total, turnoId: turno?.id ?? null,
       });
 
       if (dto.presupuestoId) {
@@ -4723,7 +4774,7 @@ export class VentasService {
       await this.insertarPagos(tx, id, pagos, {
         sucursalId, usuarioId: cobrador ?? borrador.usuarioId,
         documento: `Venta ${puntoVentaFinal}-${String(numero).padStart(8, '0')}`, clienteNombre: cliente.nombre,
-        totalOperacion: borrador.total,
+        totalOperacion: borrador.total, turnoId: turno?.id ?? null,
       });
 
       // El borrador nació de un presupuesto: este cobro lo cierra.
@@ -5685,6 +5736,14 @@ export class VentasService {
       }
       // Sus transferencias a proveedor (0095) mueren con ella — o la frenan.
       await this.ctasDisp.anularDeVenta(tx, id, razon);
+      /* Y el vuelto en efectivo de sus transferencias (0258): su egreso deja de
+       * sumar en el arqueo, igual que deja de sumar el efectivo que cobró. */
+      await tx.update(cajaMovimientos).set({
+        anuladoEn: new Date(), anuladoPor: usuarioId ?? null, anuladoMotivo: `Anulado con su venta: ${razon}`.slice(0, 300),
+      }).where(and(
+        isNull(cajaMovimientos.anuladoEn),
+        inArray(cajaMovimientos.ventaPagoId, tx.select({ id: ventaPagos.id }).from(ventaPagos).where(eq(ventaPagos.ventaId, id))),
+      ));
       /* Y sus incidencias por vender sin stock (0096): la anulación devuelve el
        * stock, así que el negativo que denunciaban dejó de existir. Dejarlas
        * abiertas sería un pendiente falso — y un pendiente falso es lo que

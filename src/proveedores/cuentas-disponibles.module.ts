@@ -593,7 +593,9 @@ export class CuentasDisponiblesService {
     const motivo = motivoDe(dto);
     const referencia = await this.db.transaction(async (tx) => {
       const { vp, v, documento } = await this.transferenciaCorregible(tx, dto.ventaPagoId);
-      const r = await this.registrarPago(tx, { cuentaDisponibleId: cuentaId, importe: money(vp.importe), ventaPagoId: vp.id }, {
+      /* Lo TRANSFERIDO (0258): con vuelto en efectivo, a la cuenta llegó importe + vuelto. */
+      const transferido = money(vp.importe + (Number(vp.vuelto) || 0));
+      const r = await this.registrarPago(tx, { cuentaDisponibleId: cuentaId, importe: transferido, ventaPagoId: vp.id }, {
         sucursalId: v.sucursalId, usuarioId, documento, clienteNombre: v.cliente ?? '', totalOperacion: money(v.total),
       }, { yaTransferido: true });
       await tx.update(ventaPagos).set({ medio: 'transferencia_proveedor', referencia: r.referencia }).where(eq(ventaPagos.id, vp.id));
@@ -602,8 +604,8 @@ export class CuentasDisponiblesService {
       await this.audit.registrar([{
         entidad: 'venta', entidadId: v.id, ambito: 'Ventas', campo: 'Medio de pago corregido', usuarioId,
         detalle: `${documento} · ${motivo}`,
-        antes: `Transferencia ${pesos(vp.importe)}${vp.referencia ? ` · ${vp.referencia}` : ''}`,
-        despues: `Transf. a proveedor ${pesos(vp.importe)} · ${r.referencia}`,
+        antes: `Transferencia ${pesos(transferido)}${vp.referencia ? ` · ${vp.referencia}` : ''}`,
+        despues: `Transf. a proveedor ${pesos(transferido)} · ${r.referencia}`,
       }], tx);
       return r.referencia;
     });
@@ -663,7 +665,8 @@ export class CuentasDisponiblesService {
         proveeMercaderia: proveedores.proveeMercaderia, proveeGastos: proveedores.proveeGastos,
       }).from(proveedores).where(eq(proveedores.id, dto.proveedorId)).limit(1);
       if (!prov) throw new BadRequestException('Ese proveedor no existe.');
-      const importe = money(vp.importe);
+      /* Lo TRANSFERIDO (0258): con vuelto en efectivo, al proveedor le llegó importe + vuelto. */
+      const importe = money(vp.importe + (Number(vp.vuelto) || 0));
       const plan = planDirecto(importe, items, prov.proveeGastos && !prov.proveeMercaderia);
       if ('error' in plan) throw new BadRequestException(plan.error);
       await exigirFueraDeConciliado(tx, prov.id, v.fecha, 'cargar un pago');
@@ -730,8 +733,8 @@ export class CuentasDisponiblesService {
       await this.audit.registrar([{
         entidad: 'venta', entidadId: v.id, ambito: 'Ventas', campo: 'Medio de pago corregido', usuarioId,
         detalle: `${documento} · ${motivo}`,
-        antes: `Transf. directa a ${prov.nombre} ${pesos(vp.importe)} · pago #${pp.id}`,
-        despues: `Transferencia ${pesos(vp.importe)} (se anuló el pago a ${prov.nombre})`,
+        antes: `Transf. directa a ${prov.nombre} ${pesos(money(vp.importe + (Number(vp.vuelto) || 0)))} · pago #${pp.id}`,
+        despues: `Transferencia ${pesos(money(vp.importe + (Number(vp.vuelto) || 0)))} (se anuló el pago a ${prov.nombre})`,
       }], tx);
     });
     return { ok: true };

@@ -1807,6 +1807,13 @@
       "when": 1797897600000,
       "tag": "0257_pagos_de_coffit",
       "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "7",
+      "when": 1797984000000,
+      "tag": "0258_vuelto_de_transferencia",
+      "breakpoints": true
     }
   ]
 }
