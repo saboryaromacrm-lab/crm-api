@@ -93,6 +93,14 @@ class CorregirQuedaDto {
   @IsBoolean() confirmado!: boolean;
 }
 
+class RendidoAparteDto {
+  @IsNumber() @Min(0.01) @Max(100_000_000_000) importe!: number;
+  /** Lo que decía el envío cuando se miró: si cambió en el medio (doble clic, otra pestaña), no se suma dos veces. */
+  @IsNumber() envioAntes!: number;
+  @IsString() @MaxLength(300) motivo!: string;
+  @IsBoolean() confirmado!: boolean;
+}
+
 /**
  * LOS BILLETES QUE SE CUENTAN (0111), los mismos que el contador de la caja.
  * De $10 para abajo no circula nada en el cajón (decisión del dueño).
@@ -212,6 +220,31 @@ export function correccionDeQueda(
     apertura: controlApertura
       ? { esperado: queda, diferencia: money(controlApertura.contado - queda) }
       : null,
+  };
+}
+
+/**
+ * LA PLATA RENDIDA APARTE (10/12/2026, pedido del dueño). En los locales que
+ * cierran una vez por semana el cajero saca la plata del cajón cada noche y la
+ * guarda aparte; si al cerrar cuenta solo el cajón, el cierre da un faltante
+ * que no existe. Caso real: Express 3, turno #197 (3/12 → 9/12) contó
+ * $201.000 de $1.206.602; los $1.000.100 apartados en la semana se los rindió
+ * al dueño por fuera del sobre.
+ *
+ * Lo rendido aparte se suma a lo contado Y a lo enviado (viaja a la caja del
+ * dueño como el sobre); lo que quedó en la caja no cambia. El detalle de
+ * billetes del sobre ya no describe el total, por eso deja de valer (null).
+ */
+export function rendidoAparte(
+  t: { envio: number; esperado: number; contado: number; diferencia: number },
+  importe: number,
+) {
+  const suma = money(importe);
+  const envio = money(t.envio + suma);
+  const contado = money(t.contado + suma);
+  return {
+    antes: { envio: money(t.envio), contado: money(t.contado), diferencia: money(t.diferencia) },
+    despues: { envio, contado, diferencia: money(contado - t.esperado) },
   };
 }
 
@@ -1335,6 +1368,75 @@ export class CajaService {
     });
   }
 
+  /**
+   * SUMAR LA PLATA RENDIDA APARTE a un cierre por envío (10/12/2026, pedido
+   * del dueño; ver `rendidoAparte`). Solo el superadmin, con motivo y
+   * confirmación, y solo mientras el sobre NO se controló en el Cash Flow: el
+   * control compara lo que llegó contra lo enviado, y lo enviado es justo lo
+   * que cambia. Si ya se controló, primero se deshace ese control.
+   *
+   * El control que firmó el cajero queda como lo firmó, con la corrección
+   * anotada (igual que «Corregir lo que quedó»). Queda en las observaciones del
+   * turno y en la auditoría, con los billetes del sobre original.
+   */
+  async sumarRendidoAparte(id: number, dto: RendidoAparteDto, usuarioId: number | null) {
+    if (dto.confirmado !== true) throw new BadRequestException('Confirmá la corrección.');
+    const motivo = String(dto.motivo ?? '').trim();
+    if (motivo.length < 10) {
+      throw new BadRequestException('Escribí el motivo: qué plata se rindió aparte, quién y a quién (por ejemplo: «la plata de los días 3 al 8, me la rindió Leo»).');
+    }
+    const importe = money(dto.importe);
+    if (!Number.isFinite(importe) || importe <= 0) throw new BadRequestException('La plata rendida aparte tiene que ser un importe mayor a $0.');
+    const $ = (n: number) => `$${money(n).toLocaleString('es-AR')}`;
+    const sg = (n: number) => `${n > 0 ? '+' : n < 0 ? '−' : ''}$${Math.abs(money(n)).toLocaleString('es-AR')}`;
+    return this.db.transaction(async (tx) => {
+      const sesion = await this.turnoCerrado(tx, id);
+      if (sesion.envioEfectivo == null) {
+        throw new BadRequestException('Este turno no se cerró con sobre: no hay envío al que sumarle la plata.');
+      }
+      if (Math.abs(money(sesion.envioEfectivo) - money(dto.envioAntes)) > 0.009) {
+        throw new ConflictException(`El envío de este cierre ya no es ${$(dto.envioAntes)} (ahora dice ${$(sesion.envioEfectivo)}): mirá el turno de nuevo antes de sumar.`);
+      }
+      const r: any = await tx.execute(sql`
+        SELECT id FROM cashflow_sobres WHERE caja_sesion_id = ${id} AND anulado_en IS NULL LIMIT 1`);
+      const [sobre] = (r.rows ?? r) as any[];
+      if (sobre) {
+        throw new ConflictException('El sobre de este cierre ya se controló (o se marcó «no corresponde») en el Cash Flow: deshacé ese control, sumá la plata y volvé a controlarlo.');
+      }
+      const { antes, despues } = rendidoAparte({
+        envio: money(sesion.envioEfectivo), esperado: money(sesion.sistemaEfectivo),
+        contado: money(sesion.declaradoEfectivo), diferencia: money(sesion.diferencia),
+      }, importe);
+      const hoy = new Date().toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' });
+      const nota = `CORREGIDO el ${hoy}: se rindieron ${$(importe)} aparte del sobre `
+        + `(enviado ${$(antes.envio)} → ${$(despues.envio)}, contado ${$(antes.contado)} → ${$(despues.contado)}, `
+        + `diferencia ${sg(antes.diferencia)} → ${sg(despues.diferencia)}). Motivo: ${motivo}`;
+      const billetesSobre = Object.entries((sesion.billetesEnvio ?? {}) as Record<string, number>)
+        .filter(([, c]) => Number(c) > 0)
+        .sort((a, b) => Number(b[0]) - Number(a[0]))
+        .map(([d, c]) => `${c} de $${Number(d).toLocaleString('es-AR')}`).join(', ');
+
+      const [turno] = await tx.update(cajaSesiones).set({
+        envioEfectivo: despues.envio,
+        declaradoEfectivo: despues.contado,
+        diferencia: despues.diferencia,
+        /* Los billetes del sobre eran de los $X del sobre, no del total: compararlos contra el total confundiría. */
+        billetesEnvio: null,
+        observaciones: sesion.observaciones ? `${sesion.observaciones} · ${nota}` : nota,
+      }).where(eq(cajaSesiones.id, id)).returning();
+      await tx.execute(sql`
+        UPDATE caja_controles SET observaciones = left(observaciones || ${` · ${nota}`}, 2000)
+         WHERE caja_sesion_id = ${id} AND observaciones LIKE 'Cierre por envío%'`);
+      await this.audit.registrar([{
+        entidad: 'caja', entidadId: id, ambito: 'Caja', campo: 'Plata rendida aparte del sobre', usuarioId,
+        detalle: `${motivo}${billetesSobre ? ` · El sobre original llevaba ${billetesSobre}` : ''}`,
+        antes: `Enviado ${$(antes.envio)} · contado ${$(antes.contado)} · diferencia ${sg(antes.diferencia)}`,
+        despues: `Enviado ${$(despues.envio)} · contado ${$(despues.contado)} · diferencia ${sg(despues.diferencia)}`,
+      }], tx);
+      return { sesion: turno, antes, despues };
+    });
+  }
+
   /** El turno que vino después en la misma sucursal (el mismo orden que usa la conciliación). */
   private async turnoSiguiente(db: any, s: { id: number; sucursalId: number }) {
     const [sig] = await db.select().from(cajaSesiones).where(and(
@@ -1637,6 +1739,13 @@ export class CajaController {
   @Permiso(PERMISO_CAJA_POSTERIOR)
   corregirQueda(@Param('id', ParseIntPipe) id: number, @Body() dto: CorregirQuedaDto, @Auth() sesion: Sesion) {
     return this.svc.corregirQueda(id, dto, sesion?.usuarioId ?? null);
+  }
+
+  /* Sumar la plata que el cajero rindió aparte del sobre (10/12/2026): solo el superadmin. */
+  @Post(':id/rendido-aparte')
+  @Permiso(PERMISO_CAJA_POSTERIOR)
+  rendidoAparte(@Param('id', ParseIntPipe) id: number, @Body() dto: RendidoAparteDto, @Auth() sesion: Sesion) {
+    return this.svc.sumarRendidoAparte(id, dto, sesion?.usuarioId ?? null);
   }
 }
 

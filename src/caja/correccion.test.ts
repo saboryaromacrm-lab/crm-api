@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { correccionDeQueda, excedenteDelFondo } from './caja.module';
+import { correccionDeQueda, excedenteDelFondo, rendidoAparte } from './caja.module';
 
 test('dejar exactamente el fondo no es «de más»', () => {
   const contados = { 20000: 50, 10000: 10, 1000: 20 }; // $1.120.000
@@ -53,4 +53,20 @@ test('corregir el cierre vuelve a medir la apertura del turno siguiente', () => 
 test('los centavos no dejan restos', () => {
   const t = { envio: 100000.1, esperado: 150000.2, contado: 150000.1, queda: 50000, diferencia: -0.1 };
   assert.deepEqual(correccionDeQueda(t, 50000.1, null).despues, { queda: 50000.1, contado: 150000.2, diferencia: 0 });
+});
+
+/* 10/12/2026 — la plata que el cajero rindió aparte del sobre (Express 3, turno #197). */
+test('el caso del Express 3: $1.000.100 rendidos aparte dejan el faltante real de la semana', () => {
+  const t = { envio: 151000, esperado: 1206602.01, contado: 201000, diferencia: -1005602.01 };
+  const r = rendidoAparte(t, 1000100);
+  assert.deepEqual(r.antes, { envio: 151000, contado: 201000, diferencia: -1005602.01 });
+  assert.deepEqual(r.despues, { envio: 1151100, contado: 1201100, diferencia: -5502.01 });
+});
+
+test('lo rendido aparte suma igual a lo enviado y a lo contado: lo que quedó en la caja no cambia', () => {
+  const t = { envio: 900000, esperado: 933829.27, contado: 950000, diferencia: 16170.73 };
+  const r = rendidoAparte(t, 0.1 + 0.2);
+  assert.equal(r.despues.envio, 900000.3);
+  assert.equal(r.despues.contado, 950000.3);
+  assert.equal(r.despues.diferencia, 16171.03);
 });
