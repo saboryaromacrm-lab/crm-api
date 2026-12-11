@@ -47,7 +47,7 @@ import { CUENTAS, FIRMA_TIPOS, MODOS, porMeses, rangoDe, rearmarRango, type Modo
 import { reporteProductos } from './productos';
 import { reporteStock, valorizarStock } from './stock';
 import { detalleDeFoto, fotosDeFinDeMes, tomarFoto } from './fotos';
-import { montosPorProveedor } from './montos';
+import { montosPorProveedor, stockDeUnProveedor } from './montos';
 import { reporteVariaciones } from './variaciones';
 import { reporteLocales } from './locales';
 import { reporteOfertas } from './ofertas';
@@ -274,6 +274,11 @@ export class MetricasService implements OnModuleInit, OnModuleDestroy {
     return { ...datos, sucursales: sucs };
   }
 
+  /** La mercadería de un proveedor en stock, para su estado de cuenta (11/12/2026). */
+  stockDeProveedor(proveedorId: number) {
+    return stockDeUnProveedor(this.db, this.pool, proveedorId);
+  }
+
   /** El stock valorizado (la misma cuenta de Montos y Stock), para el Asesor (0193): sobre el pool propio. */
   stockValorizado(sucursalId: number | null, ventana: number) {
     return valorizarStock(this.db, this.pool, { sucursalId, ventana });
@@ -435,6 +440,10 @@ export class MontosProveedoresController {
   constructor(private readonly svc: MetricasService) {}
 
   @Get() montos(@Query() q: any) { return this.svc.montos(q); }
+
+  /** Su mercadería en stock, para el estado de cuenta del proveedor: lo ve quien ve Montos o los estados de cuenta. */
+  @Get(':proveedorId') @Permiso('proveedores.montos', 'proveedores.edoc')
+  deUnProveedor(@Param('proveedorId', ParseIntPipe) id: number) { return this.svc.stockDeProveedor(id); }
 }
 
 /** Gerencia › Stock valorizado (17/11/2026): sobre el pool propio de Métricas, con la llave de su sección. */

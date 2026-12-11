@@ -202,6 +202,8 @@ export async function valorizarStock(
       valorVenta: a.sinPrecio ? null : r2(a.venta),
       /** Margen y costo de lo vendido en los últimos 365 días: la rotación y el rendimiento del stock. */
       margenAnio: r2(v?.margenAnio ?? 0), costoVendidoAnio: r2(v?.costoAnio ?? 0),
+      /** El IVA del producto (%), para dar el stock también con IVA (el resumen del proveedor, 11/12/2026). */
+      iva: Number(p.iva) || 0,
       proveedorId, tipo: p.tipo as string, categoriaId: (p.categoriaId ?? null) as number | null, marcaId: (p.marcaId ?? null) as number | null,
     };
   }).sort((x, y) => y.valor - x.valor);
