@@ -314,7 +314,16 @@ export const CATALOGO_PERMISOS = [
       /* Los feriados de Formosa y qué hace cada sucursal (0182): administración; también les llega el aviso. */
       { clave: 'sistema.feriados', nombre: 'Feriados' },
     ],
-    acciones: [],
+    acciones: [
+      /*
+       * ENTRA DIRECTO, SIN ELEGIR SUCURSAL (11/12/2026, pedido del dueño para él
+       * y para Ori). El login no le muestra el cuadro: queda parado en la central
+       * (o en la del equipo registrado) y la cambia desde el encabezado. Solo
+       * rige con «Sucursal: libre» — quien está atado a sus sucursales no puede
+       * caer en una que no eligió. El superadmin lo tiene por el comodín.
+       */
+      { clave: 'login_directo', nombre: 'Entra directo, sin elegir sucursal (solo con «Sucursal: libre»: queda en la central y la cambia arriba)' },
+    ],
   },
 ];
 
@@ -853,7 +862,9 @@ export class UsuariosService {
       sucursalId = primera.id;
     } else if (!Number.isInteger(sucursalId) || sucursalId <= 0) {
       const esSuper = r?.clave === 'superadmin' || (Array.isArray(r?.permisos) && (r.permisos as string[]).includes('*'));
-      if (!esSuper) throw new UnauthorizedException('Elegí la sucursal con la que vas a operar.');
+      /* «Entra directo» (11/12/2026): un rol libre con esa acción entra como el superadmin, parado en la central. */
+      const directo = rolCruzaSucursales(r) && Array.isArray(r?.permisos) && (r.permisos as string[]).includes('login_directo');
+      if (!esSuper && !directo) throw new UnauthorizedException('Elegí la sucursal con la que vas a operar.');
       const [central] = await this.db.select().from(sucursales).where(eq(sucursales.activa, true)).orderBy(sucursales.id).limit(1);
       if (!central) throw new UnauthorizedException('No hay sucursales cargadas.');
       sucursalId = central.id;
@@ -962,6 +973,10 @@ export class UsuariosService {
         id: usuarios.id,
         nombre: usuarios.nombre,
         pideSucursal: sql<boolean>`${roles.modoSucursal} <> 'ninguna'`,
+        /* «Entra directo» (11/12/2026, pedido del dueño): el login no le muestra
+         * el cuadro de sucursal. Es lo mismo que el servidor acepta abajo: rol
+         * libre con la acción, o el comodín. */
+        eligeSucursal: sql<boolean>`not ((${roles.modoSucursal} = 'libre' and ${roles.permisos} ? 'login_directo') or ${roles.permisos} ? '*')`,
         /* Las sucursales en las que puede entrar (0105), para que el
          * desplegable no ofrezca las ajenas. Vacía = todas. Es la misma
          * información que el desplegable ya muestra, filtrada: no dice rol. */

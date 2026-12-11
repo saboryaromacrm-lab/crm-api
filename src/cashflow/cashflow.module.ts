@@ -1047,7 +1047,7 @@ export class CashflowService {
           pagoInmediato: esCambio
             ? { importe, medio: 'transferencia', fecha, cambioPor, referencia: `A ${cambioCuenta}` }
             : { importe, medio: 'efectivo', fecha },
-        } as any, sesion);
+        } as any, sesion, { desdeCashflow: true });
         const [imp] = await tx.select({ pagoId: proveedorImputaciones.pagoId }).from(proveedorImputaciones)
           .where(eq(proveedorImputaciones.gastoId, g.id)).limit(1);
         await tx.update(cashflowMovimientos).set({ gastoId: g.id, pagoId: imp?.pagoId ?? null }).where(eq(cashflowMovimientos.id, m.id));

@@ -1192,19 +1192,31 @@ export class GastosService {
     return t.id;
   }
 
-  async crear(dto: GastoDto, sesion: Sesion) {
+  /**
+   * `desdeCashflow` (11/12/2026, caso Ori pagando a BEA desde «Sacar plata»):
+   * el gasto que nace en el Cash Flow se paga con la plata del dueño, no con el
+   * cajón de un local. Lo autoriza el permiso del Cash Flow (lo exige su
+   * controlador), así que no se le piden los candados del mostrador —permiso de
+   * pagar, «solo efectivo de tu turno»— y el gasto queda de administración, sin
+   * sucursal, sea quien sea el que lo cargue. Antes, alguien con Cash Flow que
+   * no fuera jefe chocaba con «Desde la sucursal solo se paga en EFECTIVO de tu
+   * turno abierto» y, si pasaba, el gasto se sellaba con la sucursal de su login.
+   * Solo lo pasa el Cash Flow, nunca un endpoint.
+   */
+  async crear(dto: GastoDto, sesion: Sesion, opts: { desdeCashflow?: boolean } = {}) {
+    const desdeCashflow = opts.desdeCashflow === true;
     /*
      * El alta con "lo pagué y lo cargo" tildado hace salir plata del cajón, así
      * que exige TAMBIÉN el permiso de pagar. El `@Permiso` del endpoint no puede
      * expresar esto —es un OR fijo, y el pago es opcional—, así que la condición
      * se pregunta acá, que es donde se sabe si el pago viene o no.
      */
-    if (dto.pagoInmediato && !tienePermiso(sesion.permisos, PERMISOS_PAGO)) {
+    if (dto.pagoInmediato && !desdeCashflow && !tienePermiso(sesion.permisos, PERMISOS_PAGO)) {
       throw new ForbiddenException(
         'Podés cargar el gasto, pero no registrar su pago: eso saca plata de la caja y necesita permiso propio.',
       );
     }
-    if (dto.pagoInmediato) {
+    if (dto.pagoInmediato && !desdeCashflow) {
       this.exigirPagoPropio(sesion, this.sucursalDelGasto(sesion, dto.sucursalId), dto.pagoInmediato);
     }
     const [cat] = await this.db.select().from(gastoCategorias)
@@ -1244,7 +1256,7 @@ export class GastosService {
     const letra = dto.letra ?? 'B';
     await this.chequearDuplicado(proveedorId, letra, numero, undefined, proveedorId ? '' : dto.proveedorTexto);
 
-    const sucursalId = this.sucursalDelGasto(sesion, dto.sucursalId);
+    const sucursalId = desdeCashflow ? null : this.sucursalDelGasto(sesion, dto.sucursalId);
 
     const [creado] = await this.db.insert(gastos).values({
         fecha: fechaLocal(dto.fecha) ?? undefined,
@@ -1310,7 +1322,7 @@ export class GastosService {
         // del gasto lo firma el mismo que carga el gasto.
         usuarioId: dto.usuarioId,
         imputaciones: [{ gastoId: creado.id, importe: importePago }],
-      }, sesion.sucursalId, esJefe(sesion)).catch(async (e) => {
+      }, sesion.sucursalId, desdeCashflow || esJefe(sesion)).catch(async (e) => {
         await this.db.delete(gastoItems).where(eq(gastoItems.gastoId, creado.id));
         await this.db.delete(gastos).where(and(eq(gastos.id, creado.id), sql`${gastos.pagado} = 0`));
         throw e;
