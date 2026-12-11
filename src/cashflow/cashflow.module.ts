@@ -30,7 +30,7 @@ import {
   BadRequestException, Body, ConflictException, Controller, Get, Inject, Injectable, Module, NotFoundException,
   Param, ParseIntPipe, Patch, Post, Put, Query,
 } from '@nestjs/common';
-import { IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
@@ -44,7 +44,7 @@ import { TURNO_TARDE_DESDE } from '../inventario/inventario.service';
 import { type EstadoTurno, estadoTurno } from './planilla';
 import { armarConciliacion, consultarConciliacion } from './conciliacion';
 import { cerrarHastaSql } from '../caja/plazo';
-import { PagosModule, PagosProveedorService } from '../pagos/pagos.module';
+import { DescuentoFleteDto, ImputacionDto, PagosModule, PagosProveedorService } from '../pagos/pagos.module';
 import { GastosModule, GastosService } from '../gastos/gastos.module';
 import type { OpcionesCashflow } from './vinculo';
 import { esConceptoAdelanto, esConceptoCambio, esConceptoDeposito, esConceptoSueldo, exigirConcepto, medioAlProveedor } from './conceptos';
@@ -188,6 +188,21 @@ class PagoProveedorDto {
   @IsOptional() @IsString() fecha?: string;
   /** El egreso cargado desde «Sacar plata» con un concepto que se aplica a un proveedor (0226): queda con su concepto. */
   @IsOptional() @IsInt() conceptoId?: number;
+  /**
+   * DESDE EL ESTADO DE CUENTA DEL PROVEEDOR (11/12/2026, pedido del dueño: «asiento
+   * el pago desde ahí y me olvido de darle salida en el Cash Flow»). El pago es el
+   * mismo de esa pantalla —con sus fletes descontados, la parte que paga Coffit y
+   * el aviso de pago repetido del día—; acá solo se suma el egreso de la caja central.
+   */
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
+  fletes?: DescuentoFleteDto[];
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => ImputacionDto)
+  parteCoffit?: ImputacionDto[];
+  @IsOptional() @IsInt() cuentaCoffitId?: number;
+  @IsOptional() @IsString() @MaxLength(80) cuentaCoffitAMano?: string;
+  /** Avisar (409) si ya hay un pago igual hoy, como el pago del estado de cuenta; `confirmarDuplicado` es el «sí, es otro». */
+  @IsOptional() @IsBoolean() controlarDuplicado?: boolean;
+  @IsOptional() @IsBoolean() confirmarDuplicado?: boolean;
   @IsBoolean() confirmado!: boolean;
 }
 /** Un egreso ya cargado que se aplica a un proveedor: el importe y la fecha son los del egreso. */
@@ -1132,7 +1147,16 @@ export class CashflowService {
         detalle: `Pago a ${prov.nombre} (${dto.medio === 'deposito' ? 'depósito' : cambioPor ? `efectivo por transferencia · ${cambioPor}` : 'efectivo'})${detalle ? ` · ${detalle}` : ''}`,
       }).returning();
       /* El pago de siempre. Si falla, esta transacción se deshace y el egreso no queda. */
-      const pago = await this.crearPago(prov, { ...dto, importe, fecha, detalle, imputaciones, cambioPor }, sesion);
+      const pago = await this.crearPago(prov, {
+        ...dto, importe, fecha, detalle, imputaciones, cambioPor,
+        extra: {
+          fletes: dto.fletes?.length ? dto.fletes : undefined,
+          parteCoffit: dto.parteCoffit?.length ? dto.parteCoffit : undefined,
+          cuentaCoffitId: dto.cuentaCoffitId, cuentaCoffitAMano: dto.cuentaCoffitAMano,
+          confirmarDuplicado: dto.confirmarDuplicado,
+        },
+        controlarDuplicado: dto.controlarDuplicado === true,
+      }, sesion);
       await tx.update(cashflowMovimientos).set({ pagoId: pago.id }).where(eq(cashflowMovimientos.id, m.id));
       return { ok: true, id: m.id, pagoId: pago.id, saldo: await this.saldo(tx) };
     });
@@ -1148,6 +1172,8 @@ export class CashflowService {
   private crearPago(prov: { id: number }, p: {
     destino: 'mercaderia' | 'gastos'; medio: 'efectivo' | 'deposito' | 'transferencia'; importe: number; fecha: string;
     referencia?: string; detalle: string; imputaciones: ReturnType<typeof imputacionesDe>; cambioPor?: string;
+    /** Lo que trae el pago del estado de cuenta (fletes, parte de Coffit, «sí, es otro pago»). */
+    extra?: Record<string, unknown>; controlarDuplicado?: boolean;
   }, sesion: Sesion): Promise<any> {
     return this.pagos.crear({
       proveedorId: prov.id, destino: p.destino, importe: p.importe, medio: p.medio, fecha: p.fecha,
@@ -1156,7 +1182,8 @@ export class CashflowService {
       usuarioId: sesion?.usuarioId ?? undefined,
       imputaciones: p.imputaciones.length ? p.imputaciones : undefined,
       cambioPor: p.cambioPor || undefined,
-    } as any, sesion.sucursalId, true);
+      ...(p.extra ?? {}),
+    } as any, sesion.sucursalId, true, false, { controlarDuplicado: p.controlarDuplicado === true });
   }
 
   /**
