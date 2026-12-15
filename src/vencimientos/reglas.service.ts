@@ -18,13 +18,11 @@
 import { BadRequestException, Inject, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { DRIZZLE, Database } from '../db/drizzle';
-import {
-  ofertas, presentaciones, productoListas, productoProveedores, productos, vencimientoReglas, vencimientos,
-} from '../db/schema';
+import { ofertas, vencimientoReglas, vencimientos } from '../db/schema';
 import { ConfiguracionService } from '../configuracion/configuracion.module';
 import { ListasService } from '../listas/listas.module';
 import { OfertasService } from '../ofertas/ofertas.module';
-import { costoNetoEntry, costoPrecioEntry, escalaPaquete, formatoDeCosto, precioVentaFila } from '../inventario/pricing';
+import { claveArticulo as clave, cotizarArticulos } from '../inventario/cotizar-articulos';
 import { DIAS } from './dias';
 import {
   RANGOS_REGLA, REGLAS_DE_FABRICA, describirRegla, errorDeRegla, proponer, rangoDe, rentabilidadDeOferta,
@@ -32,7 +30,6 @@ import {
 } from './reglas';
 
 const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
-const clave = (productoId: number, presentacionId: number | null) => `${productoId}-${presentacionId ?? 0}`;
 /** El CSV de listas ordenado, como lo guarda el motor de ofertas: para comparar. */
 const csv = (ids: number[]) => [...ids].sort((a, b) => a - b).join(',');
 /** Lo vendido de UN registro: su oferta, su artículo y su sucursal. */
@@ -126,48 +123,8 @@ export class ReglasVencimientoService implements OnModuleInit, OnModuleDestroy {
    * merma, redondeo del producto o el de la configuración).
    */
   async articulos(items: { productoId: number; presentacionId: number | null }[]): Promise<Map<string, Articulo>> {
-    const out = new Map<string, Articulo>();
-    if (!items.length) return out;
-    const ids = [...new Set(items.map((x) => x.productoId))];
-    const presIds = [...new Set(items.map((x) => x.presentacionId).filter((x): x is number => x != null))];
-    const [prods, provs, press, formatos, cat, cfg] = await Promise.all([
-      this.db.select().from(productos).where(inArray(productos.id, ids)),
-      this.db.select().from(productoProveedores).where(inArray(productoProveedores.productoId, ids)),
-      presIds.length ? this.db.select().from(presentaciones).where(inArray(presentaciones.id, presIds)) : Promise.resolve([]),
-      this.db.select().from(productoListas).where(inArray(productoListas.productoId, ids)),
-      this.listas.catalogo(),
-      this.cfg.get('ventas'),
-    ]);
-    const activas = new Map(cat.listas.filter((l: any) => l.activa).map((l: any) => [l.id, l]));
-    const prodDe = new Map(prods.map((p) => [p.id, p]));
-    const presDe = new Map((press as any[]).map((p) => [p.id, p]));
-    for (const it of items) {
-      const k = clave(it.productoId, it.presentacionId);
-      const p = prodDe.get(it.productoId);
-      if (out.has(k) || !p) continue;
-      const formato = formatoDeCosto(p, provs.filter((x) => x.productoId === p.id) as any[]) as any;
-      const pres = it.presentacionId != null ? presDe.get(it.presentacionId) : null;
-      const escala = pres ? escalaPaquete(pres.tamKg, p.merma) : 1;
-      const base = costoPrecioEntry(formato, p.iva) * escala;
-      const opts = { iva: p.iva, redondeo: p.redondeo ?? (Number(cfg.redondeoPrecio) || 0) };
-      /* Una fila por lista: si hay varias (la unidad y la caja), la de menos unidades es el precio por unidad. */
-      const porLista = new Map<number, any>();
-      for (const f of formatos) {
-        if (f.productoId !== p.id || (f.presentacionId ?? null) !== (it.presentacionId ?? null) || !activas.has(f.listaId)) continue;
-        const ya = porLista.get(f.listaId);
-        if (!ya || (Number(f.unidades) || 1) < (Number(ya.unidades) || 1)) porLista.set(f.listaId, f);
-      }
-      out.set(k, {
-        iva: Number(p.iva) || 0,
-        redondeo: opts.redondeo,
-        costoReal: costoNetoEntry(formato, p.iva) * escala,
-        listaBaseId: Number(cfg.listaBaseId) || null,
-        listas: [...porLista.values()]
-          .sort((a, b) => activas.get(a.listaId).orden - activas.get(b.listaId).orden)
-          .map((f) => ({ listaId: f.listaId, nombre: activas.get(f.listaId).etiqueta, precio: precioVentaFila(base, f, opts).finalUnitario })),
-      });
-    }
-    return out;
+    const [cat, cfg] = await Promise.all([this.listas.catalogo(), this.cfg.get('ventas')]);
+    return cotizarArticulos(this.db, items, cat, cfg);
   }
 
   /** Los registros abiertos (o esos `ids`) con su oferta atada, si tiene. */

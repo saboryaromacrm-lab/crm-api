@@ -26,3 +26,11 @@ test('promo mal cargada o sin promo: precio lleno', () => {
   assert.equal(totalConOferta({ tipo: 'nxm', lleva: 2, paga: 2 }, 100, 4), 400);
   assert.equal(totalConOferta({ tipo: 'porcentaje' }, 33.335, 3), 100.01);
 });
+
+test('por cantidad: si el grupo llega a N, todas al precio de la promo (se combinan sabores)', () => {
+  const o = { tipo: 'cantidad', lleva: 3, precioPromo: 900 };
+  assert.equal(totalConOferta(o, 1000, 2), 2000);           // solo, no llega
+  assert.equal(totalConOferta(o, 1000, 2, 3), 1800);        // con 1 de otro sabor, llega
+  assert.equal(totalConOferta(o, 1000, 5), 4500);           // desde 3, todas
+  assert.equal(totalConOferta({ ...o, precioPromo: 1200 }, 1000, 3), 3000);   // nunca cobra de más
+});

@@ -47,7 +47,7 @@ async function main() {
   const cfg = cfgSvc;
   const cli = new ClientesService(db as any);
   const caja = new CajaService(db as any, new AuditoriaService(db as any), new GastosService(db as any, pagosSvc));
-  const ofertasSvc = new OfertasService(db as any);
+  const ofertasSvc = new OfertasService(db as any, cfgSvc, listasSvc);
   /* El seed nunca factura contra ARCA: sin certificado el servicio se declara
    * no disponible y las ventas salen con la numeración local, como siempre. */
   const arcaSvc = new ArcaService(db as any);

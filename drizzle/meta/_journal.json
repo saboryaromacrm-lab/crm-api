@@ -1814,6 +1814,13 @@
       "when": 1797984000000,
       "tag": "0258_vuelto_de_transferencia",
       "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "7",
+      "when": 1798070400000,
+      "tag": "0259_promo_por_cantidad",
+      "breakpoints": true
     }
   ]
 }

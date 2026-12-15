@@ -36,6 +36,7 @@ import {
 import { RateLimit, TiendaRateLimitGuard } from './rate-limit.guard';
 import { CacheCorto } from './cache';
 import { MULTI_UNIDAD, totalConOferta } from './oferta-linea';
+import { modalidadMayorista as modalidadMayoristaDe } from '../inventario/cotizar-articulos';
 import { Publico } from '../auth/auth.decoradores';
 import { MIMES_IMAGEN } from '../common/archivos';
 import { telefonoArgentino } from '../common/telefono';
@@ -154,6 +155,7 @@ function describirOferta(o: any) {
     case 'nxm': return `${o.lleva}×${o.paga}`;
     case 'segunda_unidad': return `2ª unidad ${o.porcentaje}% OFF`;
     case 'pack': return `${o.lleva} x $${o.precio}`;
+    case 'cantidad': return `Llevando ${o.lleva} o más`;
     default: return o.nombre;
   }
 }
@@ -489,10 +491,7 @@ export class TiendaService {
      * y nada más. Sin lista base configurada, la primera que NO sea de la
      * modalidad mayorista: un precio de distribuidora nunca se publica como minorista.
      */
-    const modalidades = (cat.modalidades ?? []).filter((m: any) => m.activa !== false);
-    const conListas = (m: any) => !!m && activas.some((l: any) => l.modalidadId === m.id);
-    const modalidadMayorista = [modalidades.find((m: any) => m.id === cfg.modalidadMontoId), modalidades.find((m: any) => /mayorista/i.test(String(m.nombre)))]
-      .find(conListas) ?? null;
+    const modalidadMayorista = modalidadMayoristaDe(cat, cfg);
     const listaBase = activas.find((l: any) => l.id === cfg.listaBaseId)
       ?? activas.find((l: any) => l.modalidadId !== modalidadMayorista?.id) ?? null;
     const listaTienda = minorista ? listaBase
@@ -723,6 +722,8 @@ export class TiendaService {
         for (const o of ofertasWeb) {
           if (o.listasSet.size && !o.listasSet.has(listaId)) continue;
           if (!ofertaAlcanza(o, r)) continue;
+          /* La promo por cantidad (0259) solo a los productos con precio de promo cotizado. */
+          if (o.tipo === 'cantidad' && !(Number(o.preciosCantidad?.[p.id]?.promo) > 0)) continue;
           const pOferta = precioConOferta(o, precioUnidad);
           if (pOferta != null && (mejorPrecio == null || pOferta < mejorPrecio)) {
             mejor = o; mejorPrecio = pOferta;
@@ -737,7 +738,8 @@ export class TiendaService {
           ...(mejor.porVencer ? { porVencer: true, venceEl: mejor.hasta ? fechaArgentina(new Date(mejor.hasta)) : null } : {}),
           precioOferta: mejorPrecio != null ? money(mejorPrecio * por) : null,
           ...(MULTI_UNIDAD.has(mejor.tipo)
-            ? { lleva: Number(mejor.lleva) || 0, paga: Number(mejor.paga) || 0, porcentaje: Number(mejor.porcentaje) || 0, precioPack: Number(mejor.precio) || 0 }
+            ? { lleva: Number(mejor.lleva) || 0, paga: Number(mejor.paga) || 0, porcentaje: Number(mejor.porcentaje) || 0, precioPack: Number(mejor.precio) || 0,
+              ...(mejor.tipo === 'cantidad' ? { precioPromo: Number(mejor.preciosCantidad[p.id].promo) } : {}) }
             : {}),
         };
       };
@@ -1246,11 +1248,17 @@ export class TiendaService {
      * (`paquetesPorUnidad`); una bolsa cerrada, una bolsa. La misma cuenta que
      * el carrito del sitio.
      */
+    /* La promo por cantidad (0259) se mide sobre TODO su grupo: 2 de un sabor y 1 de otro llegan a 3. */
+    const grupoCantidad = new Map<number, number>();
+    for (const r of resueltos) {
+      const o = de(r).oferta;
+      if (o?.tipo === 'cantidad') grupoCantidad.set(o.id, (grupoCantidad.get(o.id) ?? 0) + r.cantidad * (r.v?.paquetesPorUnidad ?? 1));
+    }
     const totalRenglon = (r: Renglon) => {
       const x = de(r);
       if (!MULTI_UNIDAD.has(x.oferta?.tipo)) return r.cantidad * precioEfectivo(r);
       const n = r.v?.paquetesPorUnidad ?? 1;
-      return totalConOferta(x.oferta, x.precio / n, r.cantidad * n);
+      return totalConOferta(x.oferta, x.precio / n, r.cantidad * n, x.oferta.tipo === 'cantidad' ? grupoCantidad.get(x.oferta.id) : undefined);
     };
     const total = resueltos.reduce((a, r) => a + totalRenglon(r), 0);
 

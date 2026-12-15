@@ -17,7 +17,7 @@ import {
 import {
   IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString,
 } from 'class-validator';
-import { asc, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { exigirNoExclusivoCoffit } from '../productos/exclusivoCoffit';
 import { Auth, Permiso, Sesion } from '../auth/auth.decoradores';
@@ -27,13 +27,17 @@ import {
   ofertaAlcances, ofertaComponentes, ofertaStockInicial, ofertas, presentaciones, productoProveedores, productos, stock, usuarios, ventaItems,
 } from '../db/schema';
 import { normalizarMedios } from '../ventas/medios-descuento';
+import { ConfiguracionModule, ConfiguracionService } from '../configuracion/configuracion.module';
+import { ListasModule, ListasService } from '../listas/listas.module';
+import { cotizarArticulos, modalidadMayorista } from '../inventario/cotizar-articulos';
+import { precioCantidad, type PrecioCantidad } from './cantidad';
 import { MARGEN_AL_EMPEZAR_MS, alcanzaProducto, cubreSucursal, estadoOferta, inicioOferta, productosParaAlcance } from './alcance';
 /** El reloj de las fotos: las programadas se fotografían en la primera vuelta después de arrancar. */
 const CADA_MS_FOTO = 10 * 60_000;
 const r4 = (n: number) => Math.round(n * 1e4) / 1e4;
 
 export const TIPOS_OFERTA = [
-  'porcentaje', 'precio_fijo', 'nxm', 'segunda_unidad', 'pack', 'combo', 'ticket',
+  'porcentaje', 'precio_fijo', 'nxm', 'segunda_unidad', 'pack', 'combo', 'ticket', 'cantidad',
 ] as const;
 export type TipoOferta = (typeof TIPOS_OFERTA)[number];
 
@@ -84,6 +88,16 @@ const REGLAS_TIPO: Record<TipoOferta, { alcance: boolean; check: (o: any) => str
       return null;
     },
   },
+  /* Promo por cantidad (0259): `porcentaje` = dónde cae entre minorista (0) y mayorista (100); `precio` > 0 lo fija a mano. */
+  cantidad: {
+    alcance: true,
+    check: (o) => {
+      if (!(Number.isInteger(o.lleva) && o.lleva >= 2)) return 'La promo por cantidad necesita desde cuántas unidades: un entero de al menos 2.';
+      if (o.precio < 0 || o.porcentaje < 0 || o.porcentaje > 100) return 'El precio va entre el minorista (0 %) y el mayorista (100 %).';
+      if (!(o.precio > 0) && !(o.porcentaje > 0)) return 'Elegí dónde cae el precio entre el minorista y el mayorista, o escribí el precio a mano.';
+      return null;
+    },
+  },
 };
 
 class AlcanceDto {
@@ -118,12 +132,22 @@ class UpsertOfertaDto {
   @IsOptional() @IsArray() componentes?: ComponenteDto[];
 }
 
+class PreviaCantidadDto {
+  @IsArray() @IsNumber({}, { each: true }) productoIds!: number[];
+  @IsOptional() @IsNumber() porcentaje?: number;
+  @IsOptional() @IsNumber() precio?: number;
+}
+
 @Injectable()
 export class OfertasService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger('Ofertas');
   private reloj: ReturnType<typeof setInterval> | null = null;
 
-  constructor(@Inject(DRIZZLE) private readonly db: Database) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: Database,
+    private readonly cfg: ConfiguracionService,
+    private readonly listas: ListasService,
+  ) {}
 
   onModuleInit() {
     if (process.env.NODE_ENV === 'test' || process.env.OFERTAS_FOTO === '0') return;
@@ -267,11 +291,74 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
       this.db.select().from(ofertaAlcances),
       this.db.select().from(ofertaComponentes),
     ]);
-    return os.map((o) => ({
+    const lista = os.map((o) => ({
       ...o,
       alcances: als.filter((a) => a.ofertaId === o.id).map(({ tipo, refId }) => ({ tipo, refId })),
       componentes: comps.filter((c) => c.ofertaId === o.id).map(({ productoId, cantidad }) => ({ productoId, cantidad })),
     }));
+    return this.conPreciosCantidad(lista);
+  }
+
+  /**
+   * LA PROMO POR CANTIDAD VIAJA CON SUS PRECIOS (0259): por producto del grupo,
+   * el minorista, el mayorista y el de la promo, cotizados hoy. Así la caja, la
+   * venta y la tienda cobran el mismo número y un cambio de costo la mueve sola.
+   * Sin promos por cantidad no se consulta nada.
+   */
+  private async conPreciosCantidad<T extends { tipo: string; porcentaje: number; precio: number; alcances: { tipo: string; refId: number }[] }>(lista: T[]) {
+    const deCantidad = lista.filter((o) => o.tipo === 'cantidad');
+    if (!deCantidad.length) return lista.map((o) => ({ ...o, preciosCantidad: null as Record<number, PrecioCantidad> | null }));
+    const cotizar = await this.cotizadorCantidad(deCantidad.flatMap((o) => o.alcances.filter((a) => a.tipo === 'producto').map((a) => a.refId)));
+    return lista.map((o) => ({
+      ...o,
+      preciosCantidad: o.tipo === 'cantidad' ? cotizar(o, o.alcances.filter((a) => a.tipo === 'producto').map((a) => a.refId)) : null,
+    }));
+  }
+
+  /** Cotiza una vez los productos y devuelve con qué sacar los precios de una promo sobre ellos. */
+  private async cotizadorCantidad(productoIds: number[]) {
+    const ids = [...new Set(productoIds)];
+    const [cat, cfg] = await Promise.all([this.listas.catalogo(), this.cfg.get('ventas')]);
+    const arts = await cotizarArticulos(this.db, ids.map((productoId) => ({ productoId, presentacionId: null })), cat, cfg);
+    const mayId = modalidadMayorista(cat, cfg)?.id ?? null;
+    return (o: { porcentaje?: number; precio?: number }, suyos: number[]) => {
+      const precios: Record<number, PrecioCantidad> = {};
+      for (const id of suyos) {
+        const pc = precioCantidad(o, arts.get(`${id}-0`), mayId);
+        if (pc) precios[id] = pc;
+      }
+      return precios;
+    };
+  }
+
+  /** Los precios de una promo por cantidad que se está armando: la pantalla los muestra antes de guardar. */
+  async previaCantidad(dto: { productoIds?: number[]; porcentaje?: number; precio?: number }) {
+    const ids = (dto.productoIds ?? []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
+    if (!ids.length) return {};
+    return (await this.cotizadorCantidad(ids))({ porcentaje: Number(dto.porcentaje) || 0, precio: Number(dto.precio) || 0 }, ids);
+  }
+
+  /**
+   * Lo que pide la promo por cantidad además de sus números: un grupo de
+   * PRODUCTOS que se venden por unidad (no por kilo), y corre solo sobre la
+   * lista minorista (la de mostrador), decisión del dueño.
+   */
+  private async prepararCantidad(fila: { tipo: string; listas: string; incluyeFraccionados: boolean }, alcances: { tipo: string; refId: number }[]) {
+    if (fila.tipo !== 'cantidad') return;
+    if (alcances.some((a) => a.tipo !== 'producto')) {
+      throw new BadRequestException('La promo por cantidad se arma con productos: elegilos uno por uno (marca, categoría o paquete no).');
+    }
+    const ids = alcances.map((a) => a.refId);
+    const porKilo = await this.db.select({ nombre: productos.nombre }).from(productos)
+      .where(and(inArray(productos.id, ids), eq(productos.tipo, 'granel')));
+    if (porKilo.length) {
+      throw new BadRequestException(`${porKilo.map((p) => p.nombre).join(', ')} se vende${porKilo.length > 1 ? 'n' : ''} por kilo: la promo por cantidad es por unidades.`);
+    }
+    const cfg = await this.cfg.get('ventas');
+    const base = Number(cfg.listaBaseId) || 0;
+    if (!base) throw new BadRequestException('Falta la lista minorista (la de mostrador) en Ventas › Configuración: la promo corre solo sobre esa.');
+    fila.listas = String(base);
+    fila.incluyeFraccionados = false;
   }
 
   /**
@@ -284,13 +371,21 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
   async uso() {
     const r: any = await this.db.execute(sql`
       select oferta_id as "ofertaId", sum(unidades)::float8 as unidades, sum(renglones)::int as renglones,
-        sum(venta_neta)::float8 as neto, sum(descuento)::float8 as descuento, max(dia)::text as ultimo
+        sum(venta_neta)::float8 as neto, sum(descuento)::float8 as descuento, max(dia)::text as ultimo,
+        sum(venta_costeada)::float8 as costeada, sum(costo)::float8 as costo, sum(descuento_costeado)::float8 as "descCosteado"
       from metricas_oferta_dia where oferta_id > 0 group by oferta_id`);
     const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
-    return (r.rows as any[]).map((x) => ({
-      ofertaId: Number(x.ofertaId), unidades: Math.round(Number(x.unidades) * 1000) / 1000, renglones: Number(x.renglones),
-      neto: r2(x.neto), descuento: r2(x.descuento), ultimo: x.ultimo,
-    }));
+    /* La ganancia con la promo y la que habría dejado lo mismo a precio lleno (14/12/2026), sobre lo vendido con costo. */
+    return (r.rows as any[]).map((x) => {
+      const costeada = Number(x.costeada) || 0;
+      const ganancia = costeada - (Number(x.costo) || 0);
+      return {
+        ofertaId: Number(x.ofertaId), unidades: Math.round(Number(x.unidades) * 1000) / 1000, renglones: Number(x.renglones),
+        neto: r2(x.neto), descuento: r2(x.descuento), ultimo: x.ultimo,
+        ganancia: r2(ganancia), margen: costeada > 0 ? r2((ganancia / costeada) * 100) : null,
+        gananciaSinPromo: r2(ganancia + (Number(x.descCosteado) || 0)),
+      };
+    });
   }
 
   /**
@@ -394,6 +489,7 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
    */
   async crear(dto: UpsertOfertaDto, usuarioId: number | null = null, auto = false) {
     const { fila, alcances, componentes } = this.normalizar(dto);
+    await this.prepararCantidad(fila, alcances);
     const creada = await this.db.transaction(async (tx) => {
       const [o] = await tx.insert(ofertas).values({ ...fila, creadoPor: usuarioId, autoVencimiento: auto }).returning();
       await this.escribirHijas(tx, o.id, alcances, componentes);
@@ -405,6 +501,7 @@ export class OfertasService implements OnModuleInit, OnModuleDestroy {
 
   async editar(id: number, dto: UpsertOfertaDto, auto = false) {
     const { fila, alcances, componentes } = this.normalizar(dto);
+    await this.prepararCantidad(fila, alcances);
     const editada = await this.db.transaction(async (tx) => {
       const [o] = await tx.update(ofertas).set({ ...fila, autoVencimiento: auto }).where(eq(ofertas.id, id)).returning();
       if (!o) throw new NotFoundException('Oferta inexistente.');
@@ -477,6 +574,10 @@ export class OfertasController {
     return this.svc.costos();
   }
 
+  /** Los precios de la promo por cantidad mientras se arma (0259). Antes de `:id`. */
+  @Post('cantidad/precios') @Permiso('ventas.ofertas', 'ofertas')
+  previaCantidad(@Body() dto: PreviaCantidadDto) { return this.svc.previaCantidad(dto); }
+
   @Post() @Permiso('ventas.ofertas', 'ofertas')
   crear(@Body() dto: UpsertOfertaDto, @Auth() sesion: Sesion) { return this.svc.crear(dto, sesion.usuarioId); }
 
@@ -490,6 +591,7 @@ export class OfertasController {
 }
 
 @Module({
+  imports: [ConfiguracionModule, ListasModule],
   controllers: [OfertasController],
   providers: [OfertasService],
   exports: [OfertasService],

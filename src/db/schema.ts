@@ -1115,6 +1115,7 @@ export const tipoOfertaEnum = pgEnum('tipo_oferta', [
   'pack',           // N unidades por $X (final, con IVA)
   'combo',          // conjunto de productos DISTINTOS por $X (final, con IVA)
   'ticket',         // X% al total desde $monto — se sugiere, nunca sola
+  'cantidad',       // desde N unidades del grupo (mezclando sabores), precio entre minorista y mayorista (0259)
 ]);
 
 export const alcanceOfertaEnum = pgEnum('alcance_oferta', [

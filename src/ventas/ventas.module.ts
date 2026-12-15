@@ -52,6 +52,7 @@ import { ConfiguracionModule, ConfiguracionService } from '../configuracion/conf
 import { CajaModule, CajaService } from '../caja/caja.module';
 import { ListasModule, ListasService } from '../listas/listas.module';
 import { OfertasModule, OfertasService } from '../ofertas/ofertas.module';
+import { errorUmbralCantidad } from '../ofertas/cantidad';
 import { InventarioModule } from '../inventario/inventario.module';
 import { InventarioService, stockSinControl } from '../inventario/inventario.service';
 import { bultoCerrado, costoNetoPresentacion, costoPrecioEntry, costosFormato, escalaPaquete, formatoActivo, formatoDeCosto, precioVentaFila, r6 } from '../inventario/pricing';
@@ -175,8 +176,9 @@ export function ofertaAlcanza(
  * sobre el neto ya bonificado, que es donde el navegador también los mide.
  */
 function techoDeOferta(
-  o: { tipo: string; porcentaje?: number; precio?: number; lleva?: number; paga?: number },
-  datos: { cantidad: number; precioUnitario: number; descuento: number; iva: number },
+  o: { tipo: string; porcentaje?: number; precio?: number; lleva?: number; paga?: number;
+    preciosCantidad?: Record<number, { promo: number | null }> | null },
+  datos: { productoId: number; cantidad: number; precioUnitario: number; descuento: number; iva: number },
 ): number | null {
   const { cantidad: c, iva } = datos;
   const p = datos.precioUnitario * (1 - datos.descuento / 100);
@@ -204,6 +206,14 @@ function techoDeOferta(
       if (lleva < 2) return 0;
       const ahorro = lleva * p - netoDe(Number(o.precio) || 0, iva);
       return ahorro <= 0 ? 0 : money(Math.floor(c / lleva) * ahorro);
+    }
+    case 'cantidad': {
+      /* El precio de la promo para ESTE producto, el que cotizó el servidor (0259).
+       * Que el ticket llegue a la cantidad se mide aparte, sobre todo el grupo. */
+      const promo = o.preciosCantidad?.[datos.productoId]?.promo;
+      if (!(Number(promo) > 0)) return 0;
+      const pf = netoDe(Number(promo), iva);
+      return pf >= p ? 0 : money(c * (p - pf));
     }
     default:
       // 'combo': el importe no se deriva de este renglón solo (ver errorTechoCombos).
@@ -2769,7 +2779,7 @@ export class VentasService {
          * otro producto, que era la parte grave.
          */
         const techo = techoDeOferta(of, {
-          cantidad, precioUnitario: pedido, descuento: desc, iva: prod.iva,
+          productoId: prod.id, cantidad, precioUnitario: pedido, descuento: desc, iva: prod.iva,
         });
         if (techo != null && ofertaDesc > techo + 0.01) {
           throw new BadRequestException(
@@ -2907,6 +2917,8 @@ export class VentasService {
     if (errCombo) throw new BadRequestException(errCombo);
     const errTicket = errorMontoOfertaTicket(resueltos, ofertasActivas);
     if (errTicket) throw new BadRequestException(errTicket);
+    const errCantidad = errorUmbralCantidad(resueltos, ofertasActivas);
+    if (errCantidad) throw new BadRequestException(errCantidad);
     return resueltos;
   }
 
