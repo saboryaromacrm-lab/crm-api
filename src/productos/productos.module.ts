@@ -257,6 +257,12 @@ class AgregarAListaDto {
   @IsOptional() @IsBoolean() simular?: boolean;
 }
 
+/** Sacar productos de una lista de a muchos (15/12/2026, pantalla ESPECIAL X3). */
+class QuitarDeListaDto {
+  @IsInt() listaId!: number;
+  @IsArray() @ArrayMaxSize(10000) @IsInt({ each: true }) productoIds!: number[];
+}
+
 class MoverListaDto {
   @IsInt() origenId!: number;
   @IsInt() destinoId!: number;
@@ -1736,6 +1742,43 @@ export class ProductosService {
   }
 
   /**
+   * SACAR PRODUCTOS DE UNA LISTA DE A MUCHOS (15/12/2026, pantalla ESPECIAL X3).
+   * Solo la fila del producto (no la de sus paquetes) y nunca de la lista base:
+   * sin la base el producto se queda sin precio de góndola.
+   */
+  async quitarDeLista(dto: QuitarDeListaDto, usuarioId: number | null) {
+    const listaId = Number(dto.listaId);
+    const ids = [...new Set((dto.productoIds || []).map(Number).filter((x) => Number.isInteger(x) && x > 0))];
+    if (!ids.length) throw new BadRequestException('No elegiste ningún producto para sacar.');
+    const [lista] = await this.db.select().from(listasVenta).where(eq(listasVenta.id, listaId)).limit(1);
+    if (!lista) throw new BadRequestException('La lista no existe.');
+    const cfg: any = await this.cfg.get('ventas');
+    const activas = await this.db.select().from(listasVenta).where(eq(listasVenta.activa, true)).orderBy(asc(listasVenta.orden), asc(listasVenta.id));
+    const baseId = Number(cfg?.listaBaseId) || activas[0]?.id;
+    if (listaId === baseId) throw new BadRequestException('Esa es la lista base (el precio de góndola): no se vacía desde acá.');
+    const nombreLista = lista.nombre || `lista ${lista.numero}`;
+
+    let quitados = 0;
+    const tocados: number[] = [];
+    await this.db.transaction(async (tx) => {
+      const filas = await tx.select({ id: productoListas.id, productoId: productoListas.productoId }).from(productoListas)
+        .where(and(eq(productoListas.listaId, listaId), inArray(productoListas.productoId, ids), sql`${productoListas.presentacionId} IS NULL`));
+      if (!filas.length) return;
+      await tx.delete(productoListas).where(inArray(productoListas.id, filas.map((f) => f.id)));
+      quitados = filas.length;
+      tocados.push(...new Set(filas.map((f) => f.productoId)));
+      await this.audit.registrar([{
+        entidad: 'lista', entidadId: listaId, ambito: 'Formato de venta', detalle: nombreLista,
+        campo: 'Productos sacados de a muchos', antes: `${quitados} producto(s) en ${nombreLista}`, despues: 'Sacados de la lista', usuarioId,
+      }], tx);
+    });
+    if (tocados.length) {
+      await this.evolucion.snapshot(tocados, 'formato_venta', { usuarioId, detalle: `Sacados de ${nombreLista}` });
+    }
+    return { ok: true, quitados, lista: nombreLista };
+  }
+
+  /**
    * LA GUÍA DE IMPORTACIONES POR PROVEEDOR (28/9/2026, pedido del dueño: "son
    * muchos proveedores y me voy a perder"). Cada importación de costos o de
    * formatos de venta deja una fila en la AUDITORÍA del proveedor — la misma
@@ -2934,6 +2977,12 @@ export class ProductosController {
   @Post('agregar-a-lista')
   agregarALista(@Body() dto: AgregarAListaDto, @Auth() sesion: Sesion) {
     return this.svc.agregarALista(dto, sesion?.usuarioId ?? null);
+  }
+  /** Sacar productos de una lista de a muchos (la ESPECIAL X3): misma llave. */
+  @Permiso('precios', 'ventas.listas')
+  @Post('quitar-de-lista')
+  quitarDeLista(@Body() dto: QuitarDeListaDto, @Auth() sesion: Sesion) {
+    return this.svc.quitarDeLista(dto, sesion?.usuarioId ?? null);
   }
   /** Formatos de venta de un proveedor: misma llave que editar el de un producto. */
   @Permiso('precios', 'ventas.listas')

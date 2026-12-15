@@ -18,6 +18,7 @@ export type EstadoAgregar =
   | 'actualiza'  // ya está y se pidió pisar: se le cambian markup y mínimo
   | 'ya-esta'    // ya está y NO se pisa: queda como estaba
   | 'granel'     // un granel se vende con UNA sola lista (su bolsa): no entra
+  | 'sin-base'   // sin precio de góndola, la caja toma la última lista como mostrador: la X3 se cobraría desde 1 u.
   | 'sin-costo'; // sin costo el markup no da precio: no entra
 
 export interface ProductoParaAgregar {
@@ -59,6 +60,10 @@ export function planAgregarALista(
   return prods.map((p) => {
     const base = { productoId: p.id, nombre: p.nombre, marca: p.marca, mostrador: p.mostrador, actual: p.actual };
     if (p.tipo === 'granel') return { ...base, estado: 'granel', precio: null, noConviene: false };
+    /* 15/12/2026 (revisión de la ESPECIAL X3): sin fila en la lista base, la caja
+       y el servidor usan la ÚLTIMA lista como precio de mostrador; la nueva queda
+       última, así que se cobraría a todos sin mínimo. Primero, la góndola. */
+    if (p.mostrador == null) return { ...base, estado: 'sin-base', precio: null, noConviene: false };
     if (p.actual && !pisar) {
       return { ...base, estado: 'ya-esta', precio: p.actual.precioFinal, noConviene: noConviene(p.actual.precioFinal, p.mostrador) };
     }

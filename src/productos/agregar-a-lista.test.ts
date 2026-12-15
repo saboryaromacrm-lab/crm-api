@@ -38,3 +38,10 @@ test('igual o más caro que el mostrador: se avisa (en la caja nunca calificarí
   assert.equal(planAgregarALista([prod({ mostrador: 1512.5 })], { markup: 25, pisar: false })[0].noConviene, true);
   assert.equal(planAgregarALista([prod({ mostrador: null })], { markup: 25, pisar: false })[0].noConviene, false);
 });
+
+test('sin precio de góndola no entra: la caja tomaría la lista nueva como mostrador', () => {
+  const [f] = planAgregarALista([prod({ mostrador: null })], { markup: 25, pisar: false });
+  assert.equal(f.estado, 'sin-base');
+  assert.equal(f.precio, null);
+  assert.equal(planAgregarALista([prod({ mostrador: null, actual: { modoPrecio: 'markup', markup: 10, precioFijo: 0, unidadesMinimas: 3, precioFinal: 1000 } })], { markup: 25, pisar: true })[0].estado, 'sin-base');
+});

@@ -19,7 +19,7 @@
  * (If-None-Match) y no cambió, la respuesta es un 304 vacío.
  */
 import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Injectable, Module, Post, Req, Res, UnauthorizedException } from '@nestjs/common';
-import { and, eq, isNotNull } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { claveDeServicioValida } from '../auth/auth.guard';
 import { Publico } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
@@ -110,8 +110,14 @@ export class CatalogoExternoService {
     const fotoSubida = subida('producto');
     const logoSubido = subida('marca');
 
+    /* 15/12/2026 (ESPECIAL X3): con una segunda lista Minorista (la de a 3, con
+       mínimo) «el precio Minorista» ya no se elige por modalidad: `esBase` dice
+       cuál es la góndola. Campo nuevo; lo de antes no cambia. */
+    const rb: any = await this.db.execute(sql`SELECT (valor->>'listaBaseId')::int AS base FROM configuracion WHERE clave = 'ventas'`);
+    const baseId = Number(rb?.rows?.[0]?.base) || null;
     const precios = (ls: any[]) => (ls ?? []).map((l) => ({
       listaId: l.listaId,
+      esBase: l.listaId === baseId,
       lista: l.nombre,
       modalidad: l.modalidad,
       /** Precio final con IVA de UNA unidad (o un kg, en el granel suelto). */
@@ -171,7 +177,7 @@ export class CatalogoExternoService {
       sucursales: sucs,
       marcas: marcasConProductos,
       listas: cat.listas.filter((l: any) => l.activa)
-        .map((l: any) => ({ id: l.id, nombre: l.nombre, modalidad: l.modalidad, orden: l.orden })),
+        .map((l: any) => ({ id: l.id, nombre: l.nombre, modalidad: l.modalidad, orden: l.orden, esBase: l.id === baseId })),
       productos: lista,
     };
   }
