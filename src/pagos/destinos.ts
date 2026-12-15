@@ -18,3 +18,24 @@ export function juntarDestinos(listas: DestinoPago[][]): DestinoPago[] {
   }
   return [...porPapel].map(([etiqueta, c]) => ({ etiqueta, importe: c / 100 }));
 }
+
+/*
+ * AL REVÉS: CON QUÉ SE PAGÓ CADA PAPEL (15/12/2026, pedido del dueño: «debajo de
+ * la factura, que me muestre si el pago está aplicado a esa»). Cada pago ya
+ * decía a qué factura fue; ahora la factura dice qué la cubre: sus pagos y las
+ * notas de crédito que la referencian. Llegan en orden cronológico y salen un
+ * renglón por etiqueta, sumando: las transferencias de una cuenta disponible
+ * vienen todas con la misma y quedan en uno, como su renglón en el mayor.
+ */
+export type Aplicacion = { papel: string; origen: string; importe: number };
+
+/** `{ papel => [{ etiqueta del pago o la NC, importe }] }`, en el orden recibido. */
+export function origenesPorPapel(aplicaciones: Aplicacion[]): Map<string, DestinoPago[]> {
+  const listas = new Map<string, DestinoPago[]>();
+  for (const a of aplicaciones) {
+    const l = listas.get(a.papel) ?? [];
+    l.push({ etiqueta: a.origen, importe: a.importe });
+    listas.set(a.papel, l);
+  }
+  return new Map([...listas].map(([papel, l]) => [papel, juntarDestinos([l])]));
+}

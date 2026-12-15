@@ -44,11 +44,12 @@ import { etiquetaDoc } from '../common/documentos';
 import { hoyAr, segunCorte, sinIvaHasta, ZONA_AR } from '../cafeteria/cuenta';
 import {
   comprobantes, cuentaDisponiblePagos, cuentasDisponibles, cuentasPropias, facturacionesMes, facturacionesMesFacturas, gastos, pagoFormas,
-  proveedorAjustes, proveedorCompromisos, proveedorCuentas, proveedorEcheqs, proveedorPagos, proveedores, sucursales, usuarios,
+  proveedorAjustes, proveedorCompromisos, proveedorCuentas, proveedorEcheqs, proveedorImputaciones, proveedorPagos, proveedores, sucursales,
+  usuarios,
 } from '../db/schema';
 import { nombreMes } from './facturas-mes.module';
 import { FormaPagoDto, PagosModule, PagosProveedorService, exigirFechaPago } from '../pagos/pagos.module';
-import { juntarDestinos, type DestinoPago } from '../pagos/destinos';
+import { juntarDestinos, origenesPorPapel, type DestinoPago } from '../pagos/destinos';
 import { nombreCuentaSql } from '../pagos/cuentas-propias';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
@@ -1356,7 +1357,7 @@ export class FinanzasProveedorService {
       .where(eq(proveedores.id, proveedorId)).limit(1);
     if (!prov) throw new NotFoundException('Proveedor inexistente.');
 
-    const [comps, gs, pgs, ajs, formasTodas, compromisos, cuentas, docsPendientes, corteCoffit, deCuentaDisp, echeqs, pend] = await Promise.all([
+    const [comps, gs, pgs, ajs, formasTodas, compromisos, cuentas, docsPendientes, corteCoffit, deCuentaDisp, echeqs, pend, imps] = await Promise.all([
       this.db.select().from(comprobantes).where(and(
         eq(comprobantes.proveedorId, proveedorId),
         eq(comprobantes.estado, 'confirmado'),
@@ -1424,6 +1425,14 @@ export class FinanzasProveedorService {
       this.listarEcheqs({ filtro: 'activos', proveedorId }),
       /* Lo que falta de cada vencimiento, con lo pagado a cuenta descontado (ver `pendientesConCuenta`). */
       this.pendientesConCuenta(proveedorId),
+      /* Cada peso aplicado de sus pagos vivos: con esto cada factura dice qué la pagó. */
+      this.db.select({
+        pagoId: proveedorImputaciones.pagoId, importe: proveedorImputaciones.importe,
+        comprobanteId: proveedorImputaciones.comprobanteId, gastoId: proveedorImputaciones.gastoId, ajusteId: proveedorImputaciones.ajusteId,
+      }).from(proveedorImputaciones)
+        .innerJoin(proveedorPagos, eq(proveedorPagos.id, proveedorImputaciones.pagoId))
+        .where(and(eq(proveedorPagos.proveedorId, proveedorId), eq(proveedorPagos.estado, 'activo')))
+        .orderBy(proveedorImputaciones.id),
     ]);
 
     /* Lo que a Coffit le queda de cada factura impaga (4/12/2026): al pagarla se
@@ -1458,6 +1467,9 @@ export class FinanzasProveedorService {
         debe: esNc ? 0 : money(c.total),
         haber: esNc ? money(c.total) : 0,
         saldoDoc: esNc ? null : (saldoVivo.get(c.id) ?? 0),
+        /* Cómo se acordó la compra (15/12/2026): se fija al cargarla —saldada en el acto o en cuenta corriente— y
+         * no cambia cuando después se paga. Solo la factura y la liquidación: la ND ajusta otra deuda. */
+        condicionPago: c.tipo === 'factura' || c.tipo === 'liquidacion' ? c.condicionPago : null,
         /* La parte comprada para Coffit (14/10/2026): la MISMA cifra que suma su
          * cuenta corriente —a precio final desde 0176—. Solo informa: el
          * proveedor cobra la factura entera, así que no cambia este saldo. */
@@ -1544,6 +1556,17 @@ export class FinanzasProveedorService {
       ) x where pago is not null order by pago, fecha desc`)).rows as any[])) {
       modificados.set(Number(r.pago), { fecha: r.fecha, usuario: r.usuario });
     }
+    /* El flete se nombra por lo que es. En el mayor no es un detalle
+     * cosmético: leído de arriba abajo tiene que poder explicar por qué a
+     * una factura de $100.000 se le terminaron pagando $80.000. */
+    const etiquetaPago = (p: (typeof pgs)[number]) => {
+      const formas = formasPorPago.get(p.id) ?? [];
+      return p.esFlete
+        ? `Flete (${p.medio})`
+        : formas.length > 1
+          ? `Pago mixto (${formas.map((f) => f.medio).join(' + ')})`
+          : p.medio === 'pago_coffit' ? 'Pago (lo pagó Coffit)' : `Pago (${p.medio})`;
+    };
     for (const p of pgs) {
       if (cuentaDe.has(p.id)) continue;
       const formas = formasPorPago.get(p.id) ?? [];
@@ -1552,14 +1575,7 @@ export class FinanzasProveedorService {
         id: p.id,
         fecha: p.fecha,
         asentado: p.creadoEn,
-        /* El flete se nombra por lo que es. En el mayor no es un detalle
-         * cosmético: leído de arriba abajo tiene que poder explicar por qué a
-         * una factura de $100.000 se le terminaron pagando $80.000. */
-        etiqueta: p.esFlete
-          ? `Flete (${p.medio})`
-          : formas.length > 1
-            ? `Pago mixto (${formas.map((f) => f.medio).join(' + ')})`
-            : p.medio === 'pago_coffit' ? 'Pago (lo pagó Coffit)' : `Pago (${p.medio})`,
+        etiqueta: etiquetaPago(p),
         detalle: p.concepto || '',
         debe: 0,
         haber: money(p.importe),
@@ -1619,6 +1635,29 @@ export class FinanzasProveedorService {
         haber: esDebe ? 0 : money(-a.importe),
         saldoDoc: esDebe ? money(a.importe - (cubiertoAj.get(a.id) ?? 0)) : null,
       });
+    }
+    /*
+     * CON QUÉ SE PAGÓ CADA PAPEL (15/12/2026): sus pagos —las transferencias de
+     * clientes de una cuenta disponible, juntas— y las NC que lo referencian, en
+     * orden de fecha. Es el reverso de «Aplicado a» del renglón del pago.
+     */
+    const fechaLarga = (f: Date) => f.toLocaleDateString('es-AR', { timeZone: ZONA_AR, day: 'numeric', month: 'numeric', year: 'numeric' });
+    const pagoPorId = new Map(pgs.map((p) => [p.id, p]));
+    const aplicaciones = [
+      ...imps.flatMap((i) => {
+        const p = pagoPorId.get(i.pagoId);
+        if (!p) return [];
+        const papel = i.comprobanteId ? `comprobante-${i.comprobanteId}` : i.gastoId ? `gasto-${i.gastoId}` : `ajuste_debe-${i.ajusteId}`;
+        const origen = cuentaDe.has(p.id) ? 'Transferencias de clientes' : `${etiquetaPago(p)} del ${fechaLarga(p.fecha)}`;
+        return [{ fecha: p.fecha, papel, origen, importe: i.importe }];
+      }),
+      ...comps.filter((c) => c.tipo === 'nota_credito' && c.refComprobanteId)
+        .map((c) => ({ fecha: c.fecha, papel: `comprobante-${c.refComprobanteId}`, origen: etiquetaDoc(c), importe: money(c.total) })),
+    ].sort((a, b) => new Date(a.fecha).getTime() - new Date(b.fecha).getTime());
+    const pagadaCon = origenesPorPapel(aplicaciones);
+    for (const m of movs) {
+      const con = pagadaCon.get(`${m.kind}-${m.id}`);
+      if (con && ['comprobante', 'gasto', 'ajuste_debe'].includes(m.kind)) m.pagadaCon = con;
     }
     await this.colgarFletes(proveedorId, movs);
     await this.colgarDiferencias(movs);
