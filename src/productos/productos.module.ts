@@ -25,6 +25,7 @@ import {
   transferenciaItems, vencimientos, ventaItems,
 } from '../db/schema';
 import { sincronizarProveedorCoffit } from './proveedorCoffit';
+import { planAgregarALista, type ProductoParaAgregar } from './agregar-a-lista';
 import { fotoDeProducto, fotosDeProductos } from '../web/ruta-imagen';
 import {
   costoNetoEntry, costoNetoPresentacion, costoPrecioEntry, costosFormato, displaysDe, formatoActivo, formatoDeCosto,
@@ -246,6 +247,16 @@ class ImportarCostosDto {
 }
 
 /** Pasar artículos de una lista a otra (28/9/2026). */
+/** Agregar productos a una lista de a muchos (ver `agregarALista`). */
+class AgregarAListaDto {
+  @IsInt() listaId!: number;
+  @IsArray() @ArrayMaxSize(10000) @IsInt({ each: true }) productoIds!: number[];
+  @IsNumber() @Min(0) @Max(10000) markup!: number;
+  @IsNumber() @Min(0) @Max(100000) unidadesMinimas!: number;
+  @IsOptional() @IsBoolean() pisar?: boolean;
+  @IsOptional() @IsBoolean() simular?: boolean;
+}
+
 class MoverListaDto {
   @IsInt() origenId!: number;
   @IsInt() destinoId!: number;
@@ -1621,6 +1632,110 @@ export class ProductosService {
   }
 
   /**
+   * AGREGAR PRODUCTOS A UNA LISTA DE A MUCHOS (15/12/2026): la «venta de a 3»
+   * de Lucas. Ver `agregar-a-lista.ts`. Con `simular` solo devuelve el plan
+   * (la vista previa); sin él, graba en una transacción lo que el MISMO plan
+   * dice. La lista base no se toca (es el precio de góndola) y el granel no
+   * entra (se vende con una sola lista).
+   */
+  async agregarALista(dto: AgregarAListaDto, usuarioId: number | null) {
+    const listaId = Number(dto.listaId);
+    const markup = Number(dto.markup);
+    const unidadesMinimas = Number(dto.unidadesMinimas) || 0;
+    const pisar = dto.pisar === true;
+    const ids = [...new Set((dto.productoIds || []).map(Number).filter((x) => Number.isInteger(x) && x > 0))];
+    if (!ids.length) throw new BadRequestException('No hay productos para agregar.');
+    if (!Number.isFinite(markup) || markup < 0) throw new BadRequestException('El markup tiene que ser un número de 0 en adelante.');
+
+    const [lista] = await this.db.select().from(listasVenta).where(eq(listasVenta.id, listaId)).limit(1);
+    if (!lista || !lista.activa) throw new BadRequestException('La lista no existe o está dada de baja.');
+    const cfg: any = await this.cfg.get('ventas');
+    const activas = await this.db.select().from(listasVenta).where(eq(listasVenta.activa, true)).orderBy(asc(listasVenta.orden), asc(listasVenta.id));
+    const baseId = Number(cfg?.listaBaseId) || activas[0]?.id;
+    if (listaId === baseId) {
+      throw new BadRequestException('Esa es la lista base (el precio de góndola): no se carga de a muchos desde acá.');
+    }
+    const nombreLista = lista.nombre || `lista ${lista.numero}`;
+
+    const leer = async (tx: any) => {
+      const prods: any[] = [];
+      const provs: any[] = [];
+      const filas: any[] = [];
+      for (let k = 0; k < ids.length; k += 2000) {
+        const tramo = ids.slice(k, k + 2000);
+        const [ps, pv, fs] = await Promise.all([
+          tx.select().from(productos).where(inArray(productos.id, tramo)),
+          tx.select().from(productoProveedores).where(inArray(productoProveedores.productoId, tramo)),
+          tx.select().from(productoListas)
+            .where(and(inArray(productoListas.productoId, tramo), sql`${productoListas.presentacionId} IS NULL`, inArray(productoListas.listaId, [listaId, baseId]))),
+        ]);
+        prods.push(...ps); provs.push(...pv); filas.push(...fs);
+      }
+      const marcasPorId = new Map((await tx.select({ id: marcas.id, nombre: marcas.nombre }).from(marcas)).map((m: any) => [m.id, m.nombre]));
+      const items: ProductoParaAgregar[] = prods.map((p) => {
+        const costoPrecio = costoPrecioEntry(formatoDeCosto(p, provs.filter((x) => x.productoId === p.id)) as any, p.iva);
+        const opts = { iva: p.iva, redondeo: p.redondeo ?? cfg.redondeoPrecio };
+        const suya = filas.find((f) => f.productoId === p.id && f.listaId === listaId) ?? null;
+        const piso = filas.find((f) => f.productoId === p.id && f.listaId === baseId) ?? null;
+        return {
+          id: p.id, nombre: p.nombre, marca: (marcasPorId.get(p.marcaId) as string) ?? '', tipo: p.tipo, costoPrecio, opts,
+          mostrador: piso ? precioVentaFila(costoPrecio, piso, opts).finalUnitario : null,
+          actual: suya ? {
+            id: suya.id,
+            modoPrecio: suya.modoPrecio, markup: suya.markup, precioFijo: suya.precioFijo, unidadesMinimas: suya.unidadesMinimas,
+            precioFinal: precioVentaFila(costoPrecio, suya, opts).finalUnitario,
+          } as any : null,
+        };
+      });
+      items.sort((a, b) => a.marca.localeCompare(b.marca) || a.nombre.localeCompare(b.nombre));
+      return items;
+    };
+
+    if (dto.simular) {
+      const plan = planAgregarALista(await leer(this.db), { markup, pisar });
+      return { ok: true, lista: nombreLista, plan };
+    }
+
+    let agregados = 0;
+    let actualizados = 0;
+    const tocados: number[] = [];
+    await this.db.transaction(async (tx) => {
+      const items = await leer(tx);
+      const plan = planAgregarALista(items, { markup, pisar });
+      const nuevos = plan.filter((f) => f.estado === 'nuevo');
+      const aPisar = plan.filter((f) => f.estado === 'actualiza');
+      if (nuevos.length) {
+        await tx.insert(productoListas).values(nuevos.map((f) => ({
+          productoId: f.productoId, presentacionId: null, listaId, unidades: 1, codigoBarras: '',
+          modoPrecio: 'markup' as const, markup, precioFijo: 0, unidadesMinimas,
+        })));
+      }
+      for (const f of aPisar) {
+        await tx.update(productoListas)
+          .set({ modoPrecio: 'markup', markup, unidadesMinimas, unidades: 1 })
+          .where(eq(productoListas.id, (f.actual as any).id));
+      }
+      agregados = nuevos.length;
+      actualizados = aPisar.length;
+      tocados.push(...nuevos.map((f) => f.productoId), ...aPisar.map((f) => f.productoId));
+      if (!tocados.length) return;
+      const marcasTxt = [...new Set(plan.map((f) => f.marca).filter(Boolean))];
+      await this.audit.registrar([{
+        entidad: 'lista', entidadId: listaId, ambito: 'Formato de venta',
+        detalle: `${nombreLista} · ${marcasTxt.slice(0, 8).join(', ')}${marcasTxt.length > 8 ? ` y ${marcasTxt.length - 8} más` : ''}`,
+        campo: 'Productos agregados de a muchos',
+        antes: '',
+        despues: `${agregados} agregado(s)${actualizados ? ` · ${actualizados} actualizado(s)` : ''} al ${markup}% · desde ${unidadesMinimas} u.`,
+        usuarioId,
+      }], tx);
+    });
+    if (tocados.length) {
+      await this.evolucion.snapshot(tocados, 'formato_venta', { usuarioId, detalle: `Agregados a ${nombreLista} al ${markup}%` });
+    }
+    return { ok: true, agregados, actualizados, lista: nombreLista };
+  }
+
+  /**
    * LA GUÍA DE IMPORTACIONES POR PROVEEDOR (28/9/2026, pedido del dueño: "son
    * muchos proveedores y me voy a perder"). Cada importación de costos o de
    * formatos de venta deja una fila en la AUDITORÍA del proveedor — la misma
@@ -2813,6 +2928,12 @@ export class ProductosController {
   @Post('mover-lista')
   moverLista(@Body() dto: MoverListaDto, @Auth() sesion: Sesion) {
     return this.svc.moverLista(dto, sesion?.usuarioId ?? null);
+  }
+  /** Agregar productos a una lista de a muchos: misma llave que mover. */
+  @Permiso('precios', 'ventas.listas')
+  @Post('agregar-a-lista')
+  agregarALista(@Body() dto: AgregarAListaDto, @Auth() sesion: Sesion) {
+    return this.svc.agregarALista(dto, sesion?.usuarioId ?? null);
   }
   /** Formatos de venta de un proveedor: misma llave que editar el de un producto. */
   @Permiso('precios', 'ventas.listas')

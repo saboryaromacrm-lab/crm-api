@@ -33,6 +33,7 @@ import { desc, eq, sql } from 'drizzle-orm';
 import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { coffitIngredientes, coffitcostEnvios, productos } from '../db/schema';
+import { leerRespuesta, type Rechazo } from './coffitcost-respuesta';
 
 const UNIDADES_CONTENIDO = ['g', 'kg', 'ml', 'l'] as const;
 const UNIDADES_COSTO = ['kg', 'g', '100g', 'l', 'ml', '100ml', 'u', 'doc'] as const;
@@ -57,7 +58,8 @@ class IngredienteDto {
 
 /** Comparar nombres como CoffitCost: sin mayúsculas, tildes ni espacios de más. */
 const normNombre = (t: string) => String(t ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
-const COFFITCOST_URL_DEFECTO = 'https://apicoffit.saboryaroma.com/api/public/sya/costos';
+/* 15/12/2026: Coffit recibe los costos en la tienda (mismo contrato, misma X-API-Key = SYA_API_KEY de allá). */
+const COFFITCOST_URL_DEFECTO = 'https://tiendacoffit.saboryaroma.com/api/public/sya/costos';
 const coffitcost = {
   get url() { return (process.env.COFFITCOST_URL || COFFITCOST_URL_DEFECTO).trim(); },
   get clave() { return (process.env.COFFITCOST_API_KEY || '').trim(); },
@@ -331,7 +333,8 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
           signal: corte.signal,
         });
         estadoHttp = r.status;
-        respuesta = (await r.text()).slice(0, 2000);
+        /* 15/12/2026: entera (antes 2000 caracteres): de acá sale «Rechazados por CoffitCost». */
+        respuesta = (await r.text()).slice(0, 200_000);
         ok = r.ok;
       } catch (e) {
         respuesta = (e as Error)?.name === 'AbortError' ? 'CoffitCost no contestó en 15 segundos.' : `No se pudo conectar: ${(e as Error).message}`;
@@ -363,6 +366,60 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * RECHAZADOS POR COFFITCOST (15/12/2026): lo que se mandó en el último envío
+   * bueno y CoffitCost no usó, con el ingrediente nuestro al lado (por el nombre
+   * en CoffitCost) y desde qué envío viene pasando, mirando los anteriores
+   * mientras sigan legibles.
+   */
+  async rechazadosCoffitcost() {
+    const envios = await this.db.select().from(coffitcostEnvios)
+      .where(eq(coffitcostEnvios.ok, true)).orderBy(desc(coffitcostEnvios.id)).limit(60);
+    const ultimo = envios[0] ?? null;
+    if (!ultimo) return { envio: null, leida: false, motivo: 'sin-envios', resumen: null, rechazados: [], actualizados: [] };
+    const cab = (e: typeof ultimo) => ({ id: e.id, referencia: e.referencia, fecha: e.fecha.toISOString(), origen: e.origen, cantidad: e.cantidad });
+    const r = leerRespuesta(ultimo.respuesta);
+    if (!r.ok) return { envio: cab(ultimo), leida: false, motivo: r.motivo, resumen: null, rechazados: [], actualizados: [] };
+
+    /* Desde cuándo: hacia atrás, mientras el envío diga lo mismo (mismo nombre, mismo motivo). */
+    const clave = (x: Rechazo) => `${x.motivo}|${normNombre(x.nombre)}`;
+    const desde = new Map<string, { envio: ReturnType<typeof cab>; veces: number }>();
+    const vivos = new Set(r.rechazados.map(clave));
+    for (const k of vivos) desde.set(k, { envio: cab(ultimo), veces: 1 });
+    for (const e of envios.slice(1)) {
+      const ant = leerRespuesta(e.respuesta);
+      if (!ant.ok) break;
+      const enEste = new Set(ant.rechazados.map(clave));
+      for (const k of [...vivos]) {
+        if (!enEste.has(k)) { vivos.delete(k); continue; }
+        const d = desde.get(k)!;
+        d.envio = cab(e); d.veces += 1;
+      }
+      if (!vivos.size) break;
+    }
+
+    const ingredientes = await this.listar();
+    const porNombre = new Map(ingredientes.map((f) => [normNombre(f.nombreCoffit || f.nombre), f]));
+    const rechazados = r.rechazados.map((x) => {
+      const f = porNombre.get(normNombre(x.nombre)) ?? null;
+      const d = desde.get(clave(x))!;
+      return {
+        ...x,
+        desde: d.envio, vecesSeguidas: d.veces,
+        ingrediente: f && {
+          id: f.id, productoId: f.productoId, nombre: f.nombre, nombreCoffit: f.nombreCoffit || f.nombre,
+          unidadCosto: f.unidadCosto, costoConvertido: f.costoConvertido,
+          enviado: f.costoConvertido != null ? paraCoffitcost(f.costoConvertido, f.unidadCosto) : null,
+        },
+      };
+    }).sort((a, b) => a.motivo.localeCompare(b.motivo) || a.nombre.localeCompare(b.nombre, 'es'));
+    return {
+      envio: cab(ultimo), leida: true, motivo: null,
+      resumen: { recibidos: r.recibidos, actualizados: r.actualizados.length, sinCambios: r.sinCambios, rechazados: rechazados.length },
+      rechazados, actualizados: r.actualizados,
+    };
+  }
+
   async quitar(id: number) {
     const r = await this.db.delete(coffitIngredientes).where(eq(coffitIngredientes.id, id)).returning({ id: coffitIngredientes.id });
     if (!r.length) throw new NotFoundException('Ese ingrediente no existe.');
@@ -378,6 +435,7 @@ export class IngredientesController {
 
   @Get() listar() { return this.svc.listar(); }
   @Get('coffitcost') estado() { return this.svc.estadoCoffitcost(); }
+  @Get('coffitcost/rechazados') rechazados() { return this.svc.rechazadosCoffitcost(); }
   @Post('coffitcost/enviar') enviar(@Auth() s: Sesion) { return this.svc.enviar('manual', s?.usuarioId ?? null); }
   @Post() crear(@Body() dto: IngredienteDto, @Auth() s: Sesion) { return this.svc.crear(dto, s?.usuarioId ?? null); }
   @Patch(':id') editar(@Param('id', ParseIntPipe) id: number, @Body() dto: IngredienteDto, @Auth() s: Sesion) { return this.svc.editar(id, dto, s?.usuarioId ?? null); }
