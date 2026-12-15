@@ -23,3 +23,11 @@ test('al peso manda lo que pesó: 14,97 kg en 4 hormas (La Serenísima, 28/11/20
   // Por unidad o por docena, el peso no importa.
   assert.equal(convertir(porHorma, 'entero', { ...horma, unidadCosto: 'u' }, 3.7425), porHorma);
 });
+
+test('el envase que trae unidades: el maple de 30 huevos (15/12/2026)', () => {
+  const maple = { contenido: 30, contenidoUnidad: 'u', unidadCosto: 'u' };
+  assert.equal(convertir(9000, 'entero', maple), 300);                           // $9.000 el maple → $300 el huevo
+  assert.equal(convertir(9000, 'entero', { ...maple, unidadCosto: 'doc' }), 3600); // la docena
+  // Sin unidades en el envase, «por unidad» sigue siendo el envase entero.
+  assert.equal(convertir(9000, 'entero', { contenido: null, contenidoUnidad: 'g', unidadCosto: 'u' }), 9000);
+});

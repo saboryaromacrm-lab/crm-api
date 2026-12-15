@@ -945,6 +945,12 @@ export const listasVenta = pgTable('listas_venta', {
   /** Preferencia: entre las listas que el renglón habilita, gana el orden menor. */
   orden: integer('orden').notNull().default(0),
   activa: boolean('activa').notNull().default(true),
+  /**
+   * El mínimo de unidades se cuenta entre los productos de la MISMA MARCA con
+   * el MISMO PRECIO en esta lista, no por producto (0260, la ESPECIAL X3:
+   * «2 Coca Original + 1 Zero = 3»).
+   */
+  combinaMarca: boolean('combina_marca').notNull().default(false),
 }, (t) => ({
   uqNumero: uniqueIndex('uq_lista_modalidad_numero').on(t.modalidadId, t.numero),
   ixOrden: index('ix_listas_venta_orden').on(t.orden),

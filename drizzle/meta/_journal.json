@@ -1821,6 +1821,13 @@
       "when": 1798070400000,
       "tag": "0259_promo_por_cantidad",
       "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "7",
+      "when": 1798156800000,
+      "tag": "0260_lista_combina_marca",
+      "breakpoints": true
     }
   ]
 }

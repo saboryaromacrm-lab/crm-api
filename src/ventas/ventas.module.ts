@@ -2107,6 +2107,8 @@ export class VentasService {
         etiqueta: l.etiqueta,
         orden: l.orden,
         esBase: l.id === listaBase?.id,
+        /* 0260: el mínimo se cuenta por marca + mismo precio (la ESPECIAL X3). */
+        combinaMarca: !!l.combinaMarca,
       })),
       /** "12 unidades de Coca-Cola habilitan Mayorista." Desbloquean la MODALIDAD. */
       reglasMarca: (cat.reglasMarca ?? [])
@@ -2500,6 +2502,39 @@ export class VentasService {
       declaranOferta ? ((await this.ofertas.activas()) as any[]).map((o) => [o.id, o]) : [],
     );
 
+    /*
+     * LAS LISTAS QUE COMBINAN (0260, la ESPECIAL X3, 15/12/2026): su mínimo se
+     * cuenta entre los productos de la MISMA MARCA con el MISMO PRECIO final en
+     * esa lista — 2 Coca Original + 1 Zero = 3. La misma cuenta que el motor del
+     * POS (`contextoResolucion` → `porGrupo`); por eso el precio va redondeado a
+     * centavos, como el `precioFinal` que viaja al POS.
+     */
+    const claveGrupo = (listaId: number, prodId: number, marcaId: number | null, final: number) =>
+      `${listaId}|${marcaId ? `m${marcaId}` : `p${prodId}`}|${Math.round(final * 100) / 100}`;
+    const grupoDeItem = new Map<VentaItemDto, Map<number, string>>();
+    const porGrupo = new Map<string, number>();
+    if (activas.some((l: any) => l.combinaMarca)) {
+      for (const it of items) {
+        const prod = prodDe.get(Number(it.productoId));
+        const c = Number(it.cantidad) || 0;
+        if (!prod || !(c > 0)) continue;
+        const presId = it.presentacionId ?? null;
+        const pres = presId ? presDe.get(presId) : null;
+        if (presId && (!pres || pres.productoId !== prod.id)) continue;
+        const cf = costosFormato(formatoDeCosto(prod, provs.filter((x) => x.productoId === prod.id)) as any, prod.iva);
+        const costo = pres ? costoNetoPresentacion(cf.costoPrecioUnitario, pres.tamKg, prod.merma) : cf.costoPrecioUnitario;
+        const claves = new Map<number, string>();
+        for (const f of filas) {
+          if (f.productoId !== prod.id || (f.presentacionId ?? null) !== presId || !listaDe.get(f.listaId)?.combinaMarca) continue;
+          const final = precioVentaFila(costo, f, { iva: prod.iva, redondeo: prod.redondeo ?? redondeo }).finalUnitario;
+          const k = claveGrupo(f.listaId, prod.id, prod.marcaId ?? null, final);
+          claves.set(f.listaId, k);
+          porGrupo.set(k, (porGrupo.get(k) ?? 0) + c);
+        }
+        grupoDeItem.set(it, claves);
+      }
+    }
+
     /* Lo que ya se usó del precio garantizado de cada artículo, renglón por renglón (6/11/2026). */
     const usadoCotizado = new Map<string, number>();
     const resueltos = items.map((it) => {
@@ -2574,6 +2609,9 @@ export class VentasService {
        * rechazado por la API — y el cajero se enteraría al cobrar.
        */
       const llevadas = porProducto.get(prod.id) ?? cantidad;
+      /* El mínimo de una lista que combina (0260): lo del grupo marca + precio. */
+      const claveG = grupoDeItem.get(it)?.get(elegida.fila.listaId);
+      const llevadasMinimo = elegida.lista.combinaMarca && claveG ? (porGrupo.get(claveG) ?? llevadas) : llevadas;
       /*
        * EL BULTO CERRADO (1/10/2026, pedido del dueño): llevar la caja entera
        * abre el precio de bulto aunque el ticket no llegue al monto. Dos casos,
@@ -2593,7 +2631,7 @@ export class VentasService {
        * queda escrito en el renglón (`listaOrigen`) para poder auditarlo. */
       const puerta: 'base' | 'cliente' | 'auto' | 'marca' | 'bulto' | 'monto' | null = esPiso ? 'base'
         : delCliente.has(elegida.fila.listaId) ? 'cliente'
-          : (minimo > 0 && llevadas + 1e-9 >= minimo) ? 'auto'
+          : (minimo > 0 && llevadasMinimo + 1e-9 >= minimo) ? 'auto'
             : modalidadesDeMarca.get(prod.marcaId as number)?.has(elegida.lista.modalidadId) ? 'marca'
               /* El «vende por N» de la LISTA vale también para el granel (el paquete
                * de 1 kg «por 5», la bolsa del madre): lo que se excluye del granel
@@ -2616,7 +2654,7 @@ export class VentasService {
       if (!habilitada && !puedePisarPrecio) {
         throw new BadRequestException(
           `${etiqueta}: el ticket no habilita la lista ${elegida.lista.nombre}`
-          + `${minimo > 0 ? ` (pide ${minimo} unidades y el ticket lleva ${llevadas})` : ''}`
+          + `${minimo > 0 ? ` (pide ${minimo} unidades${elegida.lista.combinaMarca ? ' de la marca a ese precio' : ''} y el ticket lleva ${llevadasMinimo})` : ''}`
           + '. Hace falta el permiso para pisar precios.',
         );
       }

@@ -35,7 +35,8 @@ import { DRIZZLE, Database } from '../db/drizzle';
 import { coffitIngredientes, coffitcostEnvios, productos } from '../db/schema';
 import { leerRespuesta, type Rechazo } from './coffitcost-respuesta';
 
-const UNIDADES_CONTENIDO = ['g', 'kg', 'ml', 'l'] as const;
+/* 'u' (15/12/2026, pedido de Lucas: «un maple de huevo trae 30 unidades»): el envase trae UNIDADES. */
+const UNIDADES_CONTENIDO = ['g', 'kg', 'ml', 'l', 'u'] as const;
 const UNIDADES_COSTO = ['kg', 'g', '100g', 'l', 'ml', '100ml', 'u', 'doc'] as const;
 /** Cuántos gramos (o ml) hay en cada unidad. */
 const BASE: Record<string, number> = { g: 1, kg: 1000, ml: 1, l: 1000, '100g': 100, '100ml': 100 };
@@ -79,6 +80,9 @@ export type CostoComprobante = {
   conIva: boolean;
   /** Lo que pesó de verdad cada unidad en ese papel, si vino al peso (0250): la horma de «3,5 kg» que pesó 3,74. */
   kgPorUnidad: number | null;
+  /** Cómo vino ese renglón: cuántas unidades y de a cuántas por bulto (el maple de 30 → 180 u en bultos de 30). */
+  cantidad?: number;
+  porBulto?: number | null;
   comprobante: { id: number; tipo: string; letra: string; numero: string; fecha: string; proveedor: string };
   aConfirmar: { tipo: string; letra: string; numero: string; fecha: string; precio: number }[];
 };
@@ -93,7 +97,7 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
   if (!ids.length) return out;
   const r = await db.execute(sql`
     select * from (
-      select ci.producto_id as "productoId", ci.subtotal, ci.cantidad, ci.iva, coalesce(pr.tam_kg, 1) as tam, ci.kg_papel as "kgPapel",
+      select ci.producto_id as "productoId", ci.subtotal, ci.cantidad, ci.iva, coalesce(pr.tam_kg, 1) as tam, ci.kg_papel as "kgPapel", ci.por_bulto as "porBulto",
         c.id as "comprobanteId", c.tipo::text as tipo, c.letra::text as letra,
         c.punto_venta || '-' || lpad(coalesce(c.numero, 0)::text, 8, '0') as numero, c.fecha,
         coalesce(pv.nombre, '') as proveedor,
@@ -130,6 +134,7 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
       elegido = {
         costoBase: r4(precio), conIva: !remito,
         kgPorUnidad: Number(f.kgPapel) > 0 ? Number(f.kgPapel) / Number(f.cantidad) : null,
+        cantidad: Number(f.cantidad), porBulto: Number(f.porBulto) > 1 ? Number(f.porBulto) : null,
         comprobante: { id: Number(f.comprobanteId), ...doc, proveedor: f.proveedor },
         aConfirmar,
       };
@@ -147,8 +152,14 @@ export function convertir(
   costoBase: number, tipo: string, ing: { contenido: number | null; contenidoUnidad: string; unidadCosto: string },
   kgPorUnidad: number | null = null,
 ) {
-  if (ing.unidadCosto === 'u') return tipo === 'granel' ? null : costoBase;
-  if (ing.unidadCosto === 'doc') return tipo === 'granel' ? null : r4(costoBase * 12);
+  /*
+   * EL ENVASE QUE TRAE UNIDADES (15/12/2026): el maple de 30 huevos → el costo
+   * por unidad es el del maple / 30, y la docena 12 de esas. Sin unidades en el
+   * envase, «por unidad» sigue siendo el envase entero (sin convertir), como antes.
+   */
+  const porEnvase = ing.contenidoUnidad === 'u' && Number(ing.contenido) > 0 ? Number(ing.contenido) : 1;
+  if (ing.unidadCosto === 'u') return tipo === 'granel' ? null : porEnvase === 1 ? costoBase : r4(costoBase / porEnvase);
+  if (ing.unidadCosto === 'doc') return tipo === 'granel' ? null : r4((costoBase / porEnvase) * 12);
   /* AL PESO (28/11/2026, pedido del dueño): si el papel dijo los kg, la unidad pesa lo que
    * pesó de verdad (14,97 kg en 4 hormas = 3,74 kg), no los 3,5 del envase configurado. */
   const pesoReal = tipo !== 'granel' && MASA.has(ing.unidadCosto) && Number(kgPorUnidad) > 0 ? Number(kgPorUnidad) * 1000 : 0;
@@ -200,6 +211,11 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
       if (!MASA.has(v.unidadCosto)) throw new BadRequestException('Un producto a granel se costea por kg, 100 g o g.');
       return;
     }
+    if (v.contenidoUnidad === 'u') {
+      if (!(Number(v.contenido) > 0)) throw new BadRequestException('Poné cuántas unidades trae el envase (por ejemplo 30 en un maple de huevos).');
+      if (v.unidadCosto !== 'u' && v.unidadCosto !== 'doc') throw new BadRequestException('El envase trae unidades: el costo va por unidad o por docena.');
+      return;
+    }
     if (v.unidadCosto === 'u' || v.unidadCosto === 'doc') return;
     if (!(Number(v.contenido) > 0)) throw new BadRequestException('Poné cuánto trae el envase (por ejemplo 200 g o 1 L).');
     const esMasa = MASA.has(v.unidadCosto);
@@ -233,6 +249,9 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
         kgPorUnidad: c?.kgPorUnidad ?? null,
         conIva: c?.conIva ?? null,
         comprobante: c?.comprobante ?? null,
+        /* Para que la pantalla avise si el producto ya se compra por unidad suelta (el huevo, no el maple). */
+        ultimaCantidad: c?.cantidad ?? null,
+        ultimoPorBulto: c?.porBulto ?? null,
         aConfirmar: c?.aConfirmar ?? [],
       };
     });

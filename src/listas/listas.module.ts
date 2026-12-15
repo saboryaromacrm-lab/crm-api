@@ -73,6 +73,8 @@ class UpsertListaDto {
   @IsString() nombre!: string;
   @IsOptional() @IsInt() orden?: number;
   @IsOptional() @IsBoolean() activa?: boolean;
+  /** 0260: el mínimo se cuenta por marca + mismo precio (la ESPECIAL X3). */
+  @IsOptional() @IsBoolean() combinaMarca?: boolean;
 }
 
 class UpsertReglaMarcaDto {
@@ -225,6 +227,7 @@ export class ListasService {
       nombre: dto.nombre.trim(),
       orden: dto.orden ?? 0,
       activa: dto.activa ?? true,
+      combinaMarca: dto.combinaMarca ?? false,
     }).returning();
     return l;
   }
@@ -238,6 +241,8 @@ export class ListasService {
       nombre: dto.nombre.trim(),
       orden: dto.orden ?? 0,
       activa: dto.activa ?? true,
+      /* Sin el campo, queda como estaba: la pantalla vieja de listas no lo manda. */
+      ...(dto.combinaMarca !== undefined ? { combinaMarca: dto.combinaMarca } : {}),
     }).where(eq(listasVenta.id, id)).returning();
     if (!l) throw new NotFoundException('Lista inexistente.');
     return l;
