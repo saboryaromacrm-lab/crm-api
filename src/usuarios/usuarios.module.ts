@@ -268,6 +268,16 @@ export const CATALOGO_PERMISOS = [
     acciones: [],
   },
   {
+    /* 0262 (16/12/2026): el colaborador que hace los depósitos a proveedores. Pedirlos,
+     * controlarlos y anularlos va con el Cash Flow (la plata sale de la caja central). */
+    grupo: 'Depósitos',
+    modulo: 'depositos',
+    secciones: [
+      { clave: 'depositos.hacer', nombre: 'Depósitos (hace los que pide el dueño: ve la cuenta del proveedor y sube la foto)' },
+    ],
+    acciones: [],
+  },
+  {
     grupo: 'Gerencia',
     modulo: 'gerencia',
     /*

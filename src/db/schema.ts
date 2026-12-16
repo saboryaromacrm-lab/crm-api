@@ -2964,6 +2964,45 @@ export const cashflowMovimientos = pgTable('cashflow_movimientos', {
 }));
 
 /**
+ * DEPÓSITOS DEL COLABORADOR (0262). El dueño pide el depósito con el MISMO pago
+ * de la caja central (`pago`: el cuerpo de `/cashflow/pagos`, con facturas,
+ * fletes y parte de Coffit); el colaborador lo hace y sube la foto, y recién ahí
+ * nacen el pago al proveedor y el egreso del Cash Flow (`movimientoId`). Si eso
+ * falla, el depósito igual queda hecho y `errorPago` dice qué falta resolver.
+ * La foto va en la fila pero las listas nunca la seleccionan.
+ */
+export const depositos = pgTable('depositos', {
+  id: serial('id').primaryKey(),
+  proveedorId: integer('proveedor_id').notNull().references(() => proveedores.id, { onDelete: 'restrict' }),
+  /** La cuenta de la ficha: se muestra viva hasta depositar; `cuentaUsada` la congela. */
+  cuentaId: integer('cuenta_id').references(() => proveedorCuentas.id, { onDelete: 'set null' }),
+  importe: doublePrecision('importe').notNull(),
+  pago: jsonb('pago').$type<Record<string, unknown>>().notNull(),
+  paraCuando: date('para_cuando', { mode: 'string' }),
+  nota: text('nota').notNull().default(''),
+  /** pendiente → depositado → controlado; pendiente → no_pude (vuelve a pendiente al corregirlo); pendiente/no_pude → cancelado. */
+  estado: text('estado').notNull().default('pendiente'),
+  motivo: text('motivo').notNull().default(''),
+  pedidoPor: integer('pedido_por').references(() => usuarios.id, { onDelete: 'set null' }),
+  pedidoEn: timestamp('pedido_en', { withTimezone: true }).notNull().defaultNow(),
+  depositadoPor: integer('depositado_por').references(() => usuarios.id, { onDelete: 'set null' }),
+  depositadoEn: timestamp('depositado_en', { withTimezone: true }),
+  fechaDeposito: date('fecha_deposito', { mode: 'string' }),
+  comprobante: text('comprobante').notNull().default(''),
+  cuentaUsada: text('cuenta_usada').notNull().default(''),
+  fotoNombre: text('foto_nombre').notNull().default(''),
+  fotoMime: text('foto_mime'),
+  /** Base64 SIN el prefijo data-URL, igual que `gasto_adjuntos`. */
+  fotoData: text('foto_data'),
+  movimientoId: integer('movimiento_id').references(() => cashflowMovimientos.id, { onDelete: 'set null' }),
+  errorPago: text('error_pago').notNull().default(''),
+  controladoPor: integer('controlado_por').references(() => usuarios.id, { onDelete: 'set null' }),
+  controladoEn: timestamp('controlado_en', { withTimezone: true }),
+}, (t) => ({
+  ixEstado: index('ix_depositos_estado').on(t.estado, t.id),
+}));
+
+/**
  * Telemetría ANÓNIMA del sitio web: qué se mira y cuánto tiempo. La sesión es
  * un UUID que vive en el navegador del visitante — sin nombre, sin IP, sin
  * cookie de terceros. `productoId` va SIN foreign key a propósito: es registro

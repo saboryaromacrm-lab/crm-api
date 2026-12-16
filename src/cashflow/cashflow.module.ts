@@ -44,7 +44,7 @@ import { TURNO_TARDE_DESDE } from '../inventario/inventario.service';
 import { type EstadoTurno, estadoTurno } from './planilla';
 import { armarConciliacion, consultarConciliacion } from './conciliacion';
 import { cerrarHastaSql } from '../caja/plazo';
-import { DescuentoFleteDto, ImputacionDto, PagosModule, PagosProveedorService } from '../pagos/pagos.module';
+import { DescuentoFleteDto, ImputacionDto, NotaAplicadaDto, PagosModule, PagosProveedorService } from '../pagos/pagos.module';
 import { GastosModule, GastosService } from '../gastos/gastos.module';
 import type { OpcionesCashflow } from './vinculo';
 import { esConceptoAdelanto, esConceptoCambio, esConceptoDeposito, esConceptoSueldo, exigirConcepto, medioAlProveedor } from './conceptos';
@@ -175,7 +175,7 @@ class ImputacionCfDto {
   @IsOptional() @IsInt() gastoId?: number;
   @IsNumber() @Min(0.01) @Max(MAX_IMPORTE) importe!: number;
 }
-class PagoProveedorDto {
+export class PagoProveedorDto {
   @IsInt() proveedorId!: number;
   @IsIn(['mercaderia', 'gastos']) destino!: 'mercaderia' | 'gastos';
   /** `transferencia` = efectivo por transferencia (0175): va siempre con `cambioPor`. */
@@ -196,6 +196,8 @@ class PagoProveedorDto {
    */
   @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
   fletes?: DescuentoFleteDto[];
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => NotaAplicadaDto)
+  notas?: NotaAplicadaDto[];
   @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => ImputacionDto)
   parteCoffit?: ImputacionDto[];
   @IsOptional() @IsInt() cuentaCoffitId?: number;
@@ -1151,6 +1153,7 @@ export class CashflowService {
         ...dto, importe, fecha, detalle, imputaciones, cambioPor,
         extra: {
           fletes: dto.fletes?.length ? dto.fletes : undefined,
+          notas: dto.notas?.length ? dto.notas : undefined,
           parteCoffit: dto.parteCoffit?.length ? dto.parteCoffit : undefined,
           cuentaCoffitId: dto.cuentaCoffitId, cuentaCoffitAMano: dto.cuentaCoffitAMano,
           confirmarDuplicado: dto.confirmarDuplicado,

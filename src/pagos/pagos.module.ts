@@ -143,6 +143,12 @@ export class DescuentoFleteDto {
   @IsNumber() @Min(0.01, { message: 'El flete a descontar tiene que ser mayor a 0.' }) importe!: number;
 }
 
+/** Una NC sin factura que este pago aplica a una de las facturas que paga (ver `aplicarNotas`). */
+export class NotaAplicadaDto {
+  @IsInt() notaId!: number;
+  @IsInt() comprobanteId!: number;
+}
+
 export class CrearPagoDto {
   @IsOptional() @IsInt() proveedorId?: number;
   /**
@@ -188,6 +194,12 @@ export class CrearPagoDto {
    */
   @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
   fletes?: DescuentoFleteDto[];
+  /**
+   * LAS NOTAS DE CRÉDITO SUELTAS QUE ESTE PAGO APLICA (16/12/2026). Como los
+   * fletes: dentro de la misma transacción y antes que el pago propio.
+   */
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => NotaAplicadaDto)
+  notas?: NotaAplicadaDto[];
   /**
    * LO DE COFFIT LO PAGA COFFIT (4/12/2026, pedido del dueño). De las facturas
    * que se pagan, la parte de Coffit que Coffit transfiere desde su cuenta: en
@@ -294,11 +306,13 @@ export class EditarPagoDto {
   @IsOptional() @IsString() @MaxLength(200) motivo?: string;
 }
 
-/** Solo fletes, sin pago nuevo (ver `descontarFletes`). */
+/** Fletes y notas de crédito sueltas, sin pago nuevo (ver `descontarFletes`). */
 export class DescontarFletesDto {
   @IsInt() proveedorId!: number;
-  @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
-  fletes!: DescuentoFleteDto[];
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => DescuentoFleteDto)
+  fletes?: DescuentoFleteDto[];
+  @IsOptional() @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => NotaAplicadaDto)
+  notas?: NotaAplicadaDto[];
   @IsOptional() @IsInt() usuarioId?: number;
 }
 
@@ -896,6 +910,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
         return {
           tipo: 'comprobante' as const,
           docId: c.id,
+          /* Para la pantalla de pago: una NC suelta se aplica solo a una factura de su misma letra (`aplicarNotas`). */
+          tipoDoc: c.tipo,
+          letra: c.letra,
           fecha: c.fecha,
           vencimiento: c.vencimientoPago,
           etiqueta: etiquetaDoc(c),
@@ -1294,6 +1311,7 @@ export class PagosProveedorService implements OnApplicationBootstrap {
        * a estar disponible. Quedarse a mitad de camino sería lo peor —el flete
        * imputado a una factura que nadie terminó de pagar.
        */
+      await this.aplicarNotas(tx, dto.notas ?? [], proveedorId);
       await this.aplicarFletes(tx, dto.fletes ?? [], proveedorId, dto.usuarioId, cruzaSucursales);
 
       /*
@@ -1482,19 +1500,76 @@ export class PagosProveedorService implements OnApplicationBootstrap {
   }
 
   /**
-   * SOLO FLETES, sin pago nuevo: pasa cuando lo adelantado alcanza para cubrir
-   * el documento entero (la factura es de $20.000 y el flete fue de $20.000).
-   * No hay plata que transferir, pero la factura tiene que quedar saldada — y
-   * todo en una transacción, como cuando hay pago.
+   * LA NOTA DE CRÉDITO SUELTA SE APLICA A UNA FACTURA (16/12/2026, pedido del
+   * dueño: «que se muestren las NC que tengo, así le aplico y me descuenta»).
+   * ----------------------------------------------------------------------
+   * La NC que se cargó sin decir qué factura ajusta baja el saldo del proveedor,
+   * pero ninguna factura: al pagarlas una por una se pagaba de más. Aplicarla es
+   * lo mismo que haberla cargado contra esa factura —queda su `refComprobanteId`—,
+   * con las reglas del alta (`comprobantes.module`): mismo proveedor, una factura
+   * confirmada, la misma letra. Y entera: una NC ajusta UNA factura, así que no
+   * puede ser mayor que lo que esa factura todavía debe (si no, quedaría pagada
+   * de más). Va con las dos filas tomadas, dentro de la transacción del pago.
+   * Anular el pago no la desaplica: la nota sigue ajustando esa factura.
+   */
+  private async aplicarNotas(tx: any, notas: NotaAplicadaDto[], proveedorId: number | null) {
+    for (const n of notas) {
+      const [nc] = await tx.select().from(comprobantes)
+        .where(eq(comprobantes.id, Number(n.notaId))).limit(1).for('update');
+      if (!nc || nc.tipo !== 'nota_credito' || nc.estado !== 'confirmado') {
+        throw new BadRequestException('Esa nota de crédito no existe o no está confirmada.');
+      }
+      if (!proveedorId || nc.proveedorId !== proveedorId) {
+        throw new BadRequestException(`${etiquetaDoc(nc)} es de otro proveedor: no se puede aplicar acá.`);
+      }
+      if (nc.refComprobanteId) {
+        throw new BadRequestException(`${etiquetaDoc(nc)} ya ajusta otra factura: refrescá la pantalla.`);
+      }
+      const [f] = await tx.select().from(comprobantes)
+        .where(eq(comprobantes.id, Number(n.comprobanteId))).limit(1).for('update');
+      if (!f || f.proveedorId !== nc.proveedorId || f.tipo !== 'factura' || f.estado !== 'confirmado') {
+        throw new BadRequestException(`${etiquetaDoc(nc)} solo se aplica a una factura confirmada del mismo proveedor.`);
+      }
+      if (f.letra !== nc.letra) {
+        throw new BadRequestException(`${etiquetaDoc(nc)} es letra ${nc.letra} y ${etiquetaDoc(f)} es ${f.letra}: una nota ajusta una factura de su misma letra.`);
+      }
+      const debe = money(f.total + (await this.ajusteDe(tx, f.id)) - f.pagado);
+      if (nc.total - debe > EPS) {
+        throw new BadRequestException(
+          `${etiquetaDoc(nc)} es de $${money(nc.total).toFixed(2)} y ${etiquetaDoc(f)} debe $${debe.toFixed(2)}: una nota se aplica entera a una sola factura.`,
+        );
+      }
+      await tx.update(comprobantes).set({ refComprobanteId: f.id }).where(eq(comprobantes.id, nc.id));
+      await this.sincronizarCompromisos(tx, f.id, null);
+    }
+  }
+
+  /**
+   * SOLO FLETES O NOTAS, sin pago nuevo: pasa cuando lo descontado alcanza para
+   * cubrir el documento entero (la factura es de $20.000 y el flete fue de
+   * $20.000). No hay plata que transferir, pero la factura tiene que quedar
+   * saldada — y todo en una transacción, como cuando hay pago.
    */
   async descontarFletes(
-    proveedorId: number, fletes: DescuentoFleteDto[], usuarioId?: number, cruzaSucursales = false,
+    proveedorId: number, fletes: DescuentoFleteDto[] = [], notas: NotaAplicadaDto[] = [], usuarioId?: number, cruzaSucursales = false,
   ) {
-    if (!fletes?.length) throw new BadRequestException('No indicaste ningún flete a descontar.');
-    await this.db.transaction(
-      async (tx) => this.aplicarFletes(tx, fletes, proveedorId, usuarioId, cruzaSucursales),
-    );
-    return { ok: true, descontados: fletes.length };
+    if (!fletes.length && !notas.length) throw new BadRequestException('No indicaste ningún flete ni nota de crédito a descontar.');
+    await this.db.transaction(async (tx) => {
+      await this.aplicarNotas(tx, notas, proveedorId);
+      await this.aplicarFletes(tx, fletes, proveedorId, usuarioId, cruzaSucursales);
+    });
+    return { ok: true, descontados: fletes.length + notas.length };
+  }
+
+  /** Las notas de crédito del proveedor que no ajustan ninguna factura: las que el pago puede aplicar. */
+  async notasSueltas(proveedorId: number) {
+    const rows = await this.db.select().from(comprobantes).where(and(
+      eq(comprobantes.proveedorId, proveedorId),
+      eq(comprobantes.tipo, 'nota_credito'),
+      eq(comprobantes.estado, 'confirmado'),
+      isNull(comprobantes.refComprobanteId),
+    )).orderBy(comprobantes.fecha, comprobantes.id);
+    return rows.map((c) => ({ id: c.id, etiqueta: etiquetaDoc(c), letra: c.letra, fecha: c.fecha, total: money(c.total) }));
   }
 
   /**
@@ -2335,7 +2410,7 @@ export function exigirFechaPago(fecha?: string, formas?: { fecha?: string }[]) {
 
 export function exigirPagoDeMostrador(dto: {
   medio?: string; formas?: { medio: string }[]; cajaSesionId?: number;
-  imputaciones?: unknown[]; fletes?: unknown[];
+  imputaciones?: unknown[]; fletes?: unknown[]; notas?: unknown[];
 }) {
   const soloEfectivo = (dto.formas?.length ? dto.formas.every((f) => f.medio === 'efectivo') : true)
     && (dto.formas?.length ? true : (dto.medio ?? 'efectivo') === 'efectivo');
@@ -2345,7 +2420,7 @@ export function exigirPagoDeMostrador(dto: {
       + 'Las transferencias y los demás medios los registra administración.',
     );
   }
-  if (dto.imputaciones?.length || dto.fletes?.length) {
+  if (dto.imputaciones?.length || dto.fletes?.length || dto.notas?.length) {
     throw new ForbiddenException(
       'Desde la caja el pago queda a cuenta del proveedor: aplicarlo a una factura o a un gasto lo hace administración.',
     );
@@ -2383,6 +2458,9 @@ export class PagosProveedorController {
   ) {
     return this.svc.documentosPendientes(id, destino);
   }
+  @Get('notas-sueltas/:proveedorId') @Permiso(...ADMIN_PAGOS) notasSueltas(@Param('proveedorId', ParseIntPipe) id: number) {
+    return this.svc.notasSueltas(id);
+  }
   @Get('cuenta/:proveedorId') @Permiso(...ADMIN_PAGOS) cuenta(@Param('proveedorId', ParseIntPipe) id: number) {
     return this.svc.cuenta(id);
   }
@@ -2414,7 +2492,7 @@ export class PagosProveedorController {
     return this.svc.imputar(id, { ...dto, usuarioId: auth.usuarioId }, esJefe(auth));
   }
   @Post('descontar-fletes') @Permiso(...ADMIN_PAGOS) descontarFletes(@Body() dto: DescontarFletesDto, @Auth() auth: Sesion) {
-    return this.svc.descontarFletes(dto.proveedorId, dto.fletes, dto.usuarioId, esJefe(auth));
+    return this.svc.descontarFletes(dto.proveedorId, dto.fletes, dto.notas, dto.usuarioId, esJefe(auth));
   }
   @Post(':id/anular') async anular(@Param('id', ParseIntPipe) id: number, @Body() dto: AnularPagoDto, @Auth() auth: Sesion) {
     await this.exigirPropio(id, auth);

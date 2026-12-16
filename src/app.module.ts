@@ -48,6 +48,7 @@ import { PlataModule } from './gerencia/plata.module';
 import { ComprasGerenciaModule } from './gerencia/compras.module';
 import { SueldosModule } from './sueldos/sueldos.module';
 import { CashflowModule } from './cashflow/cashflow.module';
+import { DepositosModule } from './depositos/depositos.module';
 import { ResultadosModule } from './resultados/resultados.module';
 import { IndicadoresModule } from './indicadores/indicadores.module';
 import { AsesorModule } from './asesor/asesor.module';
@@ -68,6 +69,7 @@ import { MercadoPagoModule } from './mercadopago/mercadopago.module';
     RespaldoDriveModule,
     MetricasModule,
     CashflowModule,
+    DepositosModule,
     ResultadosModule,
     IndicadoresModule,
     AsesorModule,

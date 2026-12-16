@@ -1383,6 +1383,9 @@ export class FinanzasProveedorService {
         esFlete: proveedorPagos.esFlete,
         cambioPor: proveedorPagos.cambioPor,
         cuentaPropiaNombre: nombreCuentaSql('proveedor_pagos'),
+        /* El depósito del colaborador que lo originó (0262): su foto se mira desde acá. */
+        depositoId: sql<number | null>`(select d.id from depositos d join cashflow_movimientos dm on dm.id = d.movimiento_id
+          where dm.pago_id = "proveedor_pagos"."id" limit 1)`,
         usuarioNombre: sql<string>`coalesce(${usuarios.nombre}, '')`,
         sucursalNombre: sql<string>`coalesce(${sucursales.nombre}, '')`,
       }).from(proveedorPagos)
@@ -1584,6 +1587,7 @@ export class FinanzasProveedorService {
         cambioPor: p.cambioPor,
         /* De qué cuenta propia salió la transferencia (0207); en un pago mixto, en cada parte. */
         cuentaPropiaNombre: p.cuentaPropiaNombre,
+        depositoId: p.depositoId,
         formas,
         /* El pago se puede ANULAR desde el mayor, y solo si no tiene nada
          * aplicado: `sinAplicar` es lo que la pantalla mira para no ofrecer un

@@ -1835,6 +1835,13 @@
       "when": 1798243200000,
       "tag": "0261_coffit_envase_unidades",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1798329600000,
+      "tag": "0262_depositos",
+      "breakpoints": true
     }
   ]
 }

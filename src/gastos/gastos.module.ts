@@ -27,7 +27,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { and, asc, desc, eq, gte, inArray, lte, ne, or, sql } from 'drizzle-orm';
-import { mimeReal, nombreSeguro } from '../common/archivos';
+import { MAX_BYTES_COMPROBANTE, enviarComprobante, leerComprobante, nombreSeguro } from '../common/archivos';
 import { fechaLocal } from '../common/documentos';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
 import { ajustePorAnulacion, fechaDeCuenta, importeEnCuenta } from '../cafeteria/cuenta';
@@ -97,9 +97,6 @@ const money = (n: number) => {
 
 /** Mil millones de pesos en un solo renglón de gasto: no existe, y corta el desborde. */
 const TOPE_IMPORTE = 1_000_000_000;
-
-/** Igual que la bandeja de facturas: una foto de comprobante no pesa más. */
-const MAX_BYTES_ADJUNTO = Math.floor(2.5 * 1024 * 1024);
 
 /** 'AAAA-MM-DD', lo único que manda un `<input type="date">`. */
 const SOLO_FECHA = /^\d{4}-\d{2}-\d{2}$/;
@@ -1665,21 +1662,9 @@ export class GastosService {
   async subirAdjunto(gastoId: number, dto: AdjuntoDto) {
     const [g] = await this.db.select({ id: gastos.id }).from(gastos).where(eq(gastos.id, gastoId)).limit(1);
     if (!g) throw new NotFoundException('Gasto inexistente.');
-    const m = /^data:([^;]+);base64,(.+)$/.exec(String(dto?.data ?? ''));
-    if (!m) throw new BadRequestException('El comprobante tiene que llegar como data URL en base64.');
-
-    const buf = Buffer.from(m[2], 'base64');
-    if (buf.length > MAX_BYTES_ADJUNTO) {
-      const mb = (n: number) => (n / 1024 / 1024).toFixed(1).replace('.', ',');
-      throw new BadRequestException(`El archivo pesa ${mb(buf.length)} MB y el máximo es ${mb(MAX_BYTES_ADJUNTO)} MB.`);
-    }
-    const real = mimeReal(buf);
-    if (!real) {
-      throw new BadRequestException('Ese archivo no es una foto JPG/PNG/WebP ni un PDF: no se pudo reconocer el contenido.');
-    }
-    if (real !== m[1]) {
-      throw new BadRequestException(`El archivo dice ser ${m[1]} pero su contenido es ${real}.`);
-    }
+    const leido = leerComprobante(dto?.data, MAX_BYTES_COMPROBANTE);
+    if ('error' in leido) throw new BadRequestException(leido.error);
+    const { buf, mime: real } = leido;
 
     const [a] = await this.db.insert(gastoAdjuntos).values({
       gastoId,
@@ -1696,14 +1681,7 @@ export class GastosService {
   async verAdjunto(id: number, res: Response) {
     const [a] = await this.db.select().from(gastoAdjuntos).where(eq(gastoAdjuntos.id, id)).limit(1);
     if (!a) throw new NotFoundException('Adjunto inexistente.');
-    res.setHeader('Content-Type', a.mime);
-    // `nosniff` cierra la otra mitad: sin él el navegador puede decidir que el
-    // archivo "en realidad" es otra cosa, y el mime verificado al subir deja de
-    // servir. `inline` con nombre saneado porque se mira al lado del gasto.
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `inline; filename="${nombreSeguro(a.nombre, 'comprobante')}"`);
-    res.setHeader('Cache-Control', 'private, max-age=86400');
-    res.end(Buffer.from(a.data, 'base64'));
+    enviarComprobante(res, a);
   }
 
   /**

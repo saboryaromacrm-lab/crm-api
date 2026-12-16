@@ -38,3 +38,39 @@ export const MIMES_IMAGEN = new Set(['image/jpeg', 'image/png', 'image/webp']);
 /** Para el `filename` de la respuesta: sin comillas, saltos ni rutas. */
 export const nombreSeguro = (n: string, porDefecto = 'archivo') =>
   (n || porDefecto).replace(/[^\w.\- ]+/g, '_').slice(0, 100);
+
+/** Una foto de comprobante (gasto, depósito) no pesa más: el ERP la comprime antes de subirla. */
+export const MAX_BYTES_COMPROBANTE = Math.floor(2.5 * 1024 * 1024);
+
+const mb = (n: number) => (n / 1024 / 1024).toFixed(1).replace('.', ',');
+
+/**
+ * Un comprobante que llega como data URL en base64 (foto o PDF): los bytes y su
+ * mime REAL, o el motivo para rechazarlo. Lo usan la foto del gasto y la del
+ * depósito; lo que se guarda es `buf.toString('base64')`, exactamente lo medido.
+ */
+export function leerComprobante(dataUrl: unknown, maxBytes: number): { buf: Buffer; mime: string } | { error: string } {
+  const m = /^data:([^;]+);base64,(.+)$/.exec(String(dataUrl ?? ''));
+  if (!m) return { error: 'El comprobante tiene que llegar como data URL en base64.' };
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length > maxBytes) return { error: `El archivo pesa ${mb(buf.length)} MB y el máximo es ${mb(maxBytes)} MB.` };
+  const real = mimeReal(buf);
+  if (!real) return { error: 'Ese archivo no es una foto JPG/PNG/WebP ni un PDF: no se pudo reconocer el contenido.' };
+  if (real !== m[1]) return { error: `El archivo dice ser ${m[1]} pero su contenido es ${real}.` };
+  return { buf, mime: real };
+}
+
+/**
+ * Sirve un comprobante guardado. `nosniff` hace que el navegador respete el mime
+ * verificado al subir; `inline` con nombre saneado porque se mira en pantalla.
+ */
+export function enviarComprobante(
+  res: { setHeader(k: string, v: string): unknown; end(b: Buffer): unknown },
+  a: { mime: string; nombre: string; data: string },
+) {
+  res.setHeader('Content-Type', a.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `inline; filename="${nombreSeguro(a.nombre, 'comprobante')}"`);
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.end(Buffer.from(a.data, 'base64'));
+}
