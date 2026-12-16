@@ -378,6 +378,8 @@ export class FacturasIaService implements OnModuleInit {
         descuentos: r.descuentos ?? [],
         /* La columna de bultos del papel (5/11/2026): con ella el alta sabe que el precio es por unidad. */
         bultosPapel: r.bultos ?? 0,
+        /* Los kilos del papel (16/12/2026): con ellos Coffit saca el kilo del peso real de las piezas. */
+        kgPapel: r.kilos ?? 0,
         importe: r.importe, iva: r.alicuotaIva || ivaUnico, costoBulto,
         productoId: prod?.id ?? null, productoNombre: prod?.nombre ?? null, porBulto: prod?.porBulto ?? null,
         confianza: prod?.confianza ?? null, fuente: prod?.fuente ?? null,

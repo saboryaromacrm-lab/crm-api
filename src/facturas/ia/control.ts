@@ -30,7 +30,9 @@ const pesos = (n: number) => `$${n.toLocaleString('es-AR', { minimumFractionDigi
 
 export function renglonCierra(r: RenglonIa) {
   if (!(r.precioUnitario > 0) || !(r.cantidad > 0)) return true; // sin precio impreso (remito) no hay qué controlar
-  return Math.abs(r.cantidad * r.precioUnitario * factorDescuentos(r.descuentos) - r.importe) <= tolRenglon(r.importe);
+  const da = (q: number) => Math.abs(q * r.precioUnitario * factorDescuentos(r.descuentos) - r.importe) <= tolRenglon(r.importe);
+  /* Cobrado por kilo (16/12/2026, Paladini «Uni 3 | Kgs 3,700 | $28.126,11»): el precio es del kilo. */
+  return da(r.cantidad) || (Number(r.kilos) > 0 && da(Number(r.kilos)));
 }
 
 export function controlar(l: Pick<LecturaIa, 'renglones' | 'pie' | 'encabezado'>, totalQr = 0) {

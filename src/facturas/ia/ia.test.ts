@@ -154,3 +154,19 @@ test('limpiar: columna de BULTOS aparte (Bracema) — 1 bulto con la de unidades
   assert.equal(x.renglones[2].cantidad, 2, 'sin plata para calcular, quedan los bultos como antes');
   assert.ok(renglonCierra(x.renglones[0]));
 });
+
+test('limpiar: columna de KILOS aparte (Paladini) — 3 lomos que pesan 3,7 kg cobrados por kilo cierran', () => {
+  const x = limpiar({
+    encabezado: { tipo: 'factura', letra: 'A' },
+    renglones: [
+      { codigo: '100857', descripcion: "LOMO HORNEADO L'ABRATTO", cantidad: 3, bultos: 0, kilos: 3.7, unidad: '', precioUnitario: 28126.11, descuentos: [36.42, 25], importe: 49624.79, alicuotaIva: 21 },
+      { codigo: '1', descripcion: 'SIN KILOS', cantidad: 2, bultos: 0, unidad: '', precioUnitario: 100, descuentos: [], importe: 200, alicuotaIva: 21 },
+    ],
+    pie: {},
+  });
+  assert.equal(x.renglones[0].cantidad, 3, 'la cantidad sigue siendo de piezas');
+  assert.equal(x.renglones[0].kilos, 3.7);
+  assert.equal(x.renglones[1].kilos, 0);
+  assert.ok(renglonCierra(x.renglones[0]), 'kilos × $/kg × descuentos = importe');
+  assert.ok(!renglonCierra({ ...x.renglones[0], kilos: 0 }), 'sin los kilos no cierra');
+});

@@ -36,6 +36,7 @@ RENGLONES (uno por artículo, en el orden del papel)
 - descripcion: como está impresa, completa.
 - cantidad, unidad (UN, KG, CJ, BU, PQ… como figura) y precioUnitario impresos.
 - bultos: si el papel tiene DOS columnas de cantidad —una de BULTOS (o CAJAS, CJ, BTOS) y otra de UNIDADES (UNID, CANT)—, el número de la columna de bultos va en bultos y el de unidades en cantidad. En un renglón que trae solo bultos (la de unidades vacía), cantidad va 0. Si el papel tiene una sola columna de cantidad, bultos va 0. No conviertas una en la otra ni multipliques: copiá cada columna.
+- kilos: si el papel trae una columna de KILOS (KGS, KG, PESO) APARTE de la de unidades ("Uni 3 | Kgs 3,700": 3 piezas que pesan 3,7 kg en total), copiá ese número; si la cantidad misma está en kilos o no hay columna de peso, kilos va 0.
 - descuentos: los % de bonificación del renglón, en orden (por ejemplo "10+5" es [10, 5]); [] si no tiene.
 - importe: el importe del renglón tal como está impreso.
 - alicuotaIva: la alícuota del renglón si está impresa (21, 10.5, 27…); 0 si no.
@@ -69,7 +70,7 @@ export const ESQUEMA = objeto({
   renglones: {
     type: 'array',
     items: objeto({
-      codigo: str, descripcion: str, cantidad: num, bultos: num, unidad: str, precioUnitario: num,
+      codigo: str, descripcion: str, cantidad: num, bultos: num, kilos: num, unidad: str, precioUnitario: num,
       descuentos: { type: 'array', items: num }, importe: num, alicuotaIva: num,
     }),
   },
@@ -112,6 +113,8 @@ export type RenglonIa = {
   descuentos: number[]; importe: number; alicuotaIva: number;
   /** La columna de BULTOS, si el papel la trae aparte de la de unidades (5/11/2026); 0 si no. */
   bultos?: number;
+  /** La columna de KILOS, si el papel la trae aparte de las unidades (16/12/2026, Paladini: «Uni 3 | Kgs 3,700»); 0 si no. */
+  kilos?: number;
 };
 
 /**
@@ -172,6 +175,7 @@ export function limpiar(j: any, propio = '') {
       importe: N(r?.importe),
       alicuotaIva: Math.max(0, N(r?.alicuotaIva)),
       bultos: Math.max(0, N(r?.bultos)),
+      kilos: Math.max(0, N(r?.kilos)),
     };
     return { ...x, cantidad: unidadesDelRenglon(x) };
   }).filter((r: RenglonIa) => r.descripcion || r.codigo || r.importe);

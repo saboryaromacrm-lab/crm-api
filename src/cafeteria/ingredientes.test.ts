@@ -31,3 +31,10 @@ test('el envase que trae unidades: el maple de 30 huevos (15/12/2026)', () => {
   // Sin unidades en el envase, «por unidad» sigue siendo el envase entero.
   assert.equal(convertir(9000, 'entero', { contenido: null, contenidoUnidad: 'g', unidadCosto: 'u' }), 9000);
 });
+
+test('convertir: el lomo de Paladini — 3 piezas, 3,7 kg: el kilo sale del peso real, no del envase', () => {
+  const ing = { contenido: 3700, contenidoUnidad: 'g', unidadCosto: 'kg' };
+  /* $20.015,33 con IVA cada pieza. Sin los kilos, el envase de 3.700 g daba el kilo a $5.409. */
+  assert.equal(convertir(20015.33, 'entero', ing), 5409.5486);
+  assert.equal(Math.round(convertir(20015.33, 'entero', ing, 3.7 / 3)! * 100) / 100, 16228.65);
+});
