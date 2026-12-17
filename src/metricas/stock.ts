@@ -259,3 +259,12 @@ export async function reporteStock(
     })),
   };
 }
+
+/** El proveedor que fija el costo de cada producto HOY (la regla de `valorizarStock`): con él se reparte el stock promedio (fotos.ts). */
+export async function proveedoresDeCosto(db: Database) {
+  const [prods, provs] = await Promise.all([db.select().from(productos), db.select().from(productoProveedores)]);
+  const provsDe = new Map<number, any[]>();
+  for (const f of provs) { const a = provsDe.get(f.productoId); if (a) a.push(f); else provsDe.set(f.productoId, [f]); }
+  const de = new Map(prods.map((p: any) => [p.id as number, ((formatoDeCosto(p, provsDe.get(p.id) ?? []) as any)?.proveedorId ?? null) as number | null]));
+  return (productoId: number) => de.get(productoId) ?? null;
+}

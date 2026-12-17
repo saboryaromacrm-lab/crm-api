@@ -45,8 +45,8 @@ import {
 import { reporteIva } from './iva';
 import { CUENTAS, FIRMA_TIPOS, MODOS, porMeses, rangoDe, rearmarRango, type ModoSync } from './sincronizar';
 import { reporteProductos } from './productos';
-import { reporteStock, valorizarStock } from './stock';
-import { detalleDeFoto, fotosDeFinDeMes, tomarFoto } from './fotos';
+import { proveedoresDeCosto, reporteStock, valorizarStock } from './stock';
+import { detalleDeFoto, fotosDeFinDeMes, stockPromedio, tomarFoto } from './fotos';
 import { montosPorProveedor, stockDeUnProveedor } from './montos';
 import { reporteVariaciones } from './variaciones';
 import { reporteLocales } from './locales';
@@ -247,6 +247,16 @@ export class MetricasService implements OnModuleInit, OnModuleDestroy {
 
   /** El detalle de una foto: el inventario de cierre para el contador. */
   fotoStock(dia: string) { return this.leer((c) => detalleDeFoto(c, dia)); }
+
+  /** Stock promedio, rotación y cobertura de cada proveedor en los últimos días (ver fotos.ts). */
+  async promedioStock(q: any) {
+    const provDe = await proveedoresDeCosto(this.db);
+    const r = await this.leer((c) => stockPromedio(c, provDe, q.dias));
+    const { rows } = await this.pool.query('SELECT id, nombre FROM proveedores WHERE id = ANY($1::int[])',
+      [r.proveedores.map((x) => x.proveedorId).filter((id): id is number => id != null)]);
+    const nombre = new Map(rows.map((x) => [x.id, x.nombre]));
+    return { ...r, proveedores: r.proveedores.map((x) => ({ ...x, nombre: x.proveedorId != null ? (nombre.get(x.proveedorId) ?? '') : 'Sin proveedor' })) };
+  }
 
   /**
    * LA FOTO DEL DÍA QUE CERRÓ (0231): la saca el reloj una vez, en la primera
@@ -455,6 +465,9 @@ export class StockValorizadoController {
   @Get() stock(@Query() q: any) { return this.svc.stock(q); }
 
   @Get('fotos') fotos(@Query() q: any) { return this.svc.fotosStock(q); }
+
+  /** `?dias=30`: stock promedio, rotación y cobertura por proveedor (17/12/2026). */
+  @Get('promedio') promedio(@Query() q: any) { return this.svc.promedioStock(q); }
 
   @Get('fotos/:dia') foto(@Param('dia') dia: string) { return this.svc.fotoStock(dia); }
 }
