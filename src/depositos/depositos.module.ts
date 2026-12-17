@@ -112,20 +112,19 @@ export class DepositosService {
 
   /**
    * El número del menú y del aviso. Al dueño (con el Cash Flow) le pide lo que
-   * es suyo: controlar, lo que no se pudo hacer y lo que quedó a medias; al
-   * colaborador, lo que tiene que depositar.
+   * es suyo: lo que no se pudo hacer y lo que quedó a medias (con la foto, el
+   * depósito ya queda controlado solo); al colaborador, lo que tiene que depositar.
    */
   async contador(sesion: Sesion) {
     const r = await this.db.execute(sql`select
         count(*) filter (where d.estado = 'pendiente')::int as pendientes,
         count(*) filter (where d.estado = 'pendiente' and ${CUENTA} is null)::int as "sinCuenta",
         count(*) filter (where d.estado = 'no_pude')::int as "noPude",
-        count(*) filter (where d.estado = 'depositado' and d.movimiento_id is not null)::int as "paraControlar",
         count(*) filter (where d.estado = 'depositado' and d.movimiento_id is null)::int as "sinRegistrar"
       from depositos d where d.estado in ('pendiente', 'no_pude', 'depositado')`);
     const n = r.rows[0] as Record<string, number>;
     const esDueno = tienePermiso(sesion?.permisos ?? [], [PERMISO_CASHFLOW]);
-    return { ...n, esDueno, aviso: esDueno ? n.sinCuenta + n.noPude + n.paraControlar + n.sinRegistrar : n.pendientes };
+    return { ...n, esDueno, aviso: esDueno ? n.sinCuenta + n.noPude + n.sinRegistrar : n.pendientes };
   }
 
   /** Quiénes depositan: los usuarios activos con la marca «Hace los depósitos» (0263: de la persona, no del rol). */
@@ -241,15 +240,14 @@ export class DepositosService {
         error = motivoDelError(e);
         if (error.startsWith('Error del servidor')) this.log.error(`Depósito #${id}: no se pudo registrar el pago`, e as Error);
       }
-      await tx.update(depositos).set({ movimientoId, errorPago: error }).where(eq(depositos.id, id));
+      /* CON LA FOTO, YA CONTROLADO (17/12/2026, pedido de Lucas): registrado el pago, el depósito queda
+       * dado por hecho sin que el dueño tenga que apretar «Controlado». Si estuvo mal, se anula igual. */
+      await tx.update(depositos).set({
+        movimientoId, errorPago: error,
+        ...(movimientoId ? { estado: 'controlado' as const, controladoPor: null, controladoEn: new Date() } : {}),
+      }).where(eq(depositos.id, id));
       return { ok: true, registrado: !error, error };
     });
-  }
-
-  async controlar(id: number, sesion: Sesion) {
-    await this.cambiar(id, ['depositado'], { estado: 'controlado', controladoPor: sesion?.usuarioId ?? null, controladoEn: new Date() },
-      sql`${depositos.movimientoId} is not null`);
-    return { ok: true };
   }
 
   /**
@@ -310,8 +308,6 @@ export class DepositosController {
 
   @Post(':id/registrar') @Permiso(PERMISO_CASHFLOW)
   registrar(@Param('id', ParseIntPipe) id: number, @Body() dto: RegistrarDto, @Auth() s: Sesion) { return this.svc.registrar(id, s, dto?.aCuenta === true); }
-  @Post(':id/controlado') @Permiso(PERMISO_CASHFLOW)
-  controlar(@Param('id', ParseIntPipe) id: number, @Auth() s: Sesion) { return this.svc.controlar(id, s); }
   @Post(':id/anular') @Permiso(PERMISO_CASHFLOW)
   anular(@Param('id', ParseIntPipe) id: number, @Body() dto: MotivoDto, @Auth() s: Sesion) { return this.svc.anular(id, dto.motivo, s); }
 }

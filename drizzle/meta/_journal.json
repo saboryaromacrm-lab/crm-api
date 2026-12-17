@@ -1849,6 +1849,13 @@
       "when": 1798416000000,
       "tag": "0263_depositos_por_usuario",
       "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "7",
+      "when": 1798502400000,
+      "tag": "0264_depositos_controlados_al_subir",
+      "breakpoints": true
     }
   ]
 }
