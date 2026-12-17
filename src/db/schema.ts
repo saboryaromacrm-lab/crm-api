@@ -331,6 +331,12 @@ export const usuarios = pgTable('usuarios', {
    * (admin/superadmin) entra a todas igual: cruza por el selector del encabezado.
    */
   sucursales: jsonb('sucursales').$type<number[]>().notNull().default([]),
+  /**
+   * HACE LOS DEPÓSITOS A PROVEEDORES (0263). Es de la PERSONA, no del rol: dado
+   * por rol entraban todos los de ese puesto. La sesión le suma `depositos.hacer`
+   * (ver `conDepositos`). Lo marca quien maneja el Cash Flow.
+   */
+  haceDepositos: boolean('hace_depositos').notNull().default(false),
 });
 
 /**

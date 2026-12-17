@@ -18,7 +18,8 @@
  *   4. El dueño mira la foto y lo controla; «Anular» deshace el pago y el
  *      egreso y el pedido vuelve a pendiente.
  *
- * Quién: el colaborador con `depositos.hacer`; el dueño con el permiso del Cash
+ * Quién: el colaborador con `depositos.hacer` —la marca de su USUARIO (0263), no
+ * de su rol—; el dueño con el permiso del Cash
  * Flow, porque el pedido termina sacando plata de la caja central.
  */
 import {
@@ -127,10 +128,10 @@ export class DepositosService {
     return { ...n, esDueno, aviso: esDueno ? n.sinCuenta + n.noPude + n.paraControlar + n.sinRegistrar : n.pendientes };
   }
 
-  /** Quiénes depositan: los usuarios activos cuyo rol tiene la llave (el comodín no cuenta). */
+  /** Quiénes depositan: los usuarios activos con la marca «Hace los depósitos» (0263: de la persona, no del rol). */
   async colaboradores() {
-    const r = await this.db.execute(sql`select u.id, u.nombre from usuarios u join roles r on r.id = u.rol_id
-      where u.activo and r.permisos @> ${JSON.stringify([PERMISO_DEPOSITOS])}::jsonb order by u.nombre`);
+    const r = await this.db.execute(sql`select u.id, u.nombre from usuarios u
+      where u.activo and u.hace_depositos order by u.nombre`);
     return r.rows;
   }
 

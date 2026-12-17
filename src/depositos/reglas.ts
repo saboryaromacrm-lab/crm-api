@@ -8,6 +8,13 @@
 import { HttpException } from '@nestjs/common';
 
 export const PERMISO_DEPOSITOS = 'depositos.hacer';
+/**
+ * LA LLAVE ES DE LA PERSONA (0263, 17/12/2026, pedido de Lucas): no está en el
+ * catálogo de roles —dada por rol entraban todos los de ese puesto—; la sesión
+ * se la suma a quien tiene la marca «Hace los depósitos» (`usuarios.hace_depositos`).
+ */
+export const conDepositos = (permisos: string[], hace: boolean) =>
+  (hace && !permisos.includes(PERMISO_DEPOSITOS) ? [...permisos, PERMISO_DEPOSITOS] : permisos);
 
 const ZONA = 'America/Argentina/Buenos_Aires';
 export const hoyAr = () => new Date().toLocaleDateString('sv-SE', { timeZone: ZONA });

@@ -27,6 +27,8 @@ import { FrenoLogin } from '../auth/freno-login';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { PERMISOS_BASE, conPermisosBase } from '../auth/permisos-base';
 import { conSueldos, tieneSueldos } from '../sueldos/acceso';
+import { conDepositos } from '../depositos/reglas';
+import { PERMISO_CASHFLOW } from '../cashflow/a-controlar';
 import { Auth, Permiso, Publico, type Sesion } from '../auth/auth.decoradores';
 import { rolCruzaSucursales } from '../auth/modo-sucursal';
 /* Dos funciones sueltas, no un servicio: el login las necesita antes de que
@@ -268,16 +270,6 @@ export const CATALOGO_PERMISOS = [
     acciones: [],
   },
   {
-    /* 0262 (16/12/2026): el colaborador que hace los depósitos a proveedores. Pedirlos,
-     * controlarlos y anularlos va con el Cash Flow (la plata sale de la caja central). */
-    grupo: 'Depósitos',
-    modulo: 'depositos',
-    secciones: [
-      { clave: 'depositos.hacer', nombre: 'Depósitos (hace los que pide el dueño: ve la cuenta del proveedor y sube la foto)' },
-    ],
-    acciones: [],
-  },
-  {
     grupo: 'Gerencia',
     modulo: 'gerencia',
     /*
@@ -370,6 +362,17 @@ const COMODIN = '*';
 const PERMISO_DESCUENTO_MANUAL = 'usuarios.descuento_manual';
 const textoDescuento = (n: number) => (n > 0 ? `Hasta ${n.toLocaleString('es-AR')} %` : 'No puede');
 /** 0..100 con medio punto; ausente = no se toca. */
+/**
+ * «HACE LOS DEPÓSITOS» (0263): la da quien maneja el Cash Flow, porque lo que
+ * deposita esa persona sale de la caja central. Por usuario y no por rol: dada
+ * por rol entraban todos los de ese puesto (17/12/2026, pedido de Lucas).
+ */
+function exigirDaDepositos(sesion?: Sesion) {
+  if (!(sesion?.permisos ?? []).some((p) => p === COMODIN || p === PERMISO_CASHFLOW)) {
+    throw new ForbiddenException('Quién hace los depósitos lo marca quien maneja el Cash Flow.');
+  }
+}
+
 function topeDescuento(v: unknown, sesion?: Sesion): number | undefined {
   if (v == null || v === '') return undefined;
   const n = Math.round(Number(v) * 2) / 2;
@@ -467,6 +470,8 @@ function publico(u: any, r: any) {
     sucursales: Array.isArray(u.sucursales) ? u.sucursales : [],
     /** Descuento a mano (0147): hasta cuánto %. 0 = no puede. */
     descuentoManualMax: Number(u.descuentoManualMax) || 0,
+    /** Hace los depósitos a proveedores (0263): de la persona, no del rol. */
+    haceDepositos: !!u.haceDepositos,
     /** Entra en cualquier sucursal y cambia desde el encabezado (0224). */
     cruzaSucursales: rolCruzaSucursales(r),
   };
@@ -742,15 +747,17 @@ export class UsuariosService {
     const locales = await this.nombresDeSucursales(suc);
     /* Por defecto 0: sin descuento a mano (0147). Darle uno es del dueño. */
     const descuentoManualMax = Number(o?.descuentoManualMax) > 0 ? topeDescuento(o.descuentoManualMax, sesion)! : 0;
+    const haceDepositos = !!o?.haceDepositos;
+    if (haceDepositos) exigirDaDepositos(sesion);
     const u = await this.db.transaction(async (tx) => {
       const [nuevo] = await tx.insert(usuarios).values({
         nombre, rolId: r.id, passwordHash: hashPassword(password), activo: o?.activo !== false,
-        relevoCaja, pinHash: pin ? hashPassword(pin) : '', sucursales: suc, descuentoManualMax,
+        relevoCaja, pinHash: pin ? hashPassword(pin) : '', sucursales: suc, descuentoManualMax, haceDepositos,
       }).returning();
       if (o?.esEmpleado) await marcarEmpleado(tx, nuevo.id, true);
       await this.audit.registrar([{
         entidad: 'usuario', entidadId: nuevo.id, ambito: 'Usuarios', detalle: nombre, campo: 'Usuario creado',
-        despues: `Rol ${r.nombre} · ${locales}${relevoCaja ? ' · relevo de caja' : ''}${descuentoManualMax ? ` · descuento a mano ${textoDescuento(descuentoManualMax).toLowerCase()}` : ''}${o?.esEmpleado ? ' · empleado' : ''}${nuevo.activo ? '' : ' · inactivo'}`,
+        despues: `Rol ${r.nombre} · ${locales}${relevoCaja ? ' · relevo de caja' : ''}${descuentoManualMax ? ` · descuento a mano ${textoDescuento(descuentoManualMax).toLowerCase()}` : ''}${haceDepositos ? ' · hace los depósitos' : ''}${o?.esEmpleado ? ' · empleado' : ''}${nuevo.activo ? '' : ' · inactivo'}`,
         usuarioId: sesion?.usuarioId ?? null,
       }], tx);
       return nuevo;
@@ -943,7 +950,7 @@ export class UsuariosService {
        * los del rol más los de fábrica (`permisos-base.ts`). Sin esto el
        * login devolvía menos claves que el refresco siguiente, y la sesión
        * recién abierta se comportaba distinto que al minuto. */
-      usuario: { ...publico(u, r), permisos: conSueldos(conPermisosBase(r?.permisos, r?.clave ?? ''), await tieneSueldos(this.db, u.id)) },
+      usuario: { ...publico(u, r), permisos: conDepositos(conSueldos(conPermisosBase(r?.permisos, r?.clave ?? ''), await tieneSueldos(this.db, u.id)), !!u.haceDepositos) },
       /* `null` para el puesto sin sucursal: el encabezado no muestra ninguna y
        * el contexto del frontend nace vacío, que es la verdad. */
       sucursal: sinSucursal ? null : { id: suc.id, nombre: suc.nombre },
@@ -1144,6 +1151,10 @@ export class UsuariosService {
     }
     const tope = topeDescuento(o?.descuentoManualMax, sesion);
     if (tope !== undefined && tope !== (Number(u.descuentoManualMax) || 0)) patch.descuentoManualMax = tope;
+    if (o?.haceDepositos != null && !!o.haceDepositos !== u.haceDepositos) {
+      exigirDaDepositos(sesion);
+      patch.haceDepositos = !!o.haceDepositos;
+    }
     let sucursalesCambiaron = false;
     if (o?.sucursales != null) {
       const nuevas = await this.sucursalesValidas(o.sucursales);
@@ -1165,6 +1176,7 @@ export class UsuariosService {
         ...(patch.passwordHash ? [{ ...base, campo: 'Contraseña', despues: 'Cambiada' }] : []),
         ...(patch.pinHash ? [{ ...base, campo: 'PIN de relevo', despues: u.pinHash ? 'Cambiado' : 'Definido' }] : []),
         ...(patch.relevoCaja != null ? [{ ...base, campo: 'Relevo de caja', antes: siNo(u.relevoCaja), despues: siNo(patch.relevoCaja) }] : []),
+        ...(patch.haceDepositos != null ? [{ ...base, campo: 'Hace los depósitos', antes: siNo(u.haceDepositos), despues: siNo(patch.haceDepositos) }] : []),
         ...(patch.descuentoManualMax != null ? [{ ...base, campo: 'Descuento a mano', antes: textoDescuento(Number(u.descuentoManualMax) || 0), despues: textoDescuento(patch.descuentoManualMax) }] : []),
         ...(esEmpleado != null ? [{ ...base, campo: 'Es empleado', antes: siNo(eraEmpleado), despues: siNo(esEmpleado) }] : []),
         ...(sucursalesCambiaron ? [{

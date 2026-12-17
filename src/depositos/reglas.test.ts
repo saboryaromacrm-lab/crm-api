@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BadRequestException } from '@nestjs/common';
-import { esDia, motivoDelError, pagoAlDepositar, pagoPedido, textoCuenta } from './reglas';
+import { PERMISO_DEPOSITOS, conDepositos, esDia, motivoDelError, pagoAlDepositar, pagoPedido, textoCuenta } from './reglas';
 import { leerComprobante } from '../common/archivos';
 
 const PAGO = {
@@ -65,4 +65,10 @@ test('leerComprobante: mime de los bytes y tope de tamaño', () => {
   assert.match((leerComprobante(`data:image/jpeg;base64,${png.toString('base64')}`, 1000) as any).error, /dice ser image\/jpeg/);
   assert.match((leerComprobante(`data:image/png;base64,${png.toString('base64')}`, 10) as any).error, /máximo/);
   assert.match((leerComprobante('<svg/>', 1000) as any).error, /data URL/);
+});
+
+test('conDepositos: la llave la suma la marca del usuario, no el rol (0263)', () => {
+  assert.deepEqual(conDepositos(['ventas.caja'], true), ['ventas.caja', PERMISO_DEPOSITOS]);
+  assert.deepEqual(conDepositos(['ventas.caja'], false), ['ventas.caja']);
+  assert.deepEqual(conDepositos([PERMISO_DEPOSITOS], true), [PERMISO_DEPOSITOS]);
 });
