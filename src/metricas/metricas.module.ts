@@ -52,6 +52,7 @@ import { reporteVariaciones } from './variaciones';
 import { reporteLocales } from './locales';
 import { reporteOfertas } from './ofertas';
 import { reporteQuiebres } from './quiebres';
+import { reporteLista } from './lista';
 import { GuardarAnteriorDto, guardarAnterior, localesConAnterior, quitarAnterior, reporteAnterior } from './anterior';
 
 /** La llave de Gerencia › Métricas (en el catálogo desde el 9/11/2026). */
@@ -210,6 +211,14 @@ export class MetricasService implements OnModuleInit, OnModuleDestroy {
   comparar(q: any) {
     const [a, b] = this.dosPeriodos(q);
     return this.leer((c) => reporteComparar(c, a, b, this.paso(q.paso)));
+  }
+
+  /** Ventas › ESPECIAL X3 › Ventas (18/12/2026): lo vendido con una lista, en vivo. */
+  ventasDeLista(q: any) {
+    const f = this.filtro(q);
+    const listaId = Number(q.listaId);
+    if (!Number.isInteger(listaId) || listaId <= 0) throw new BadRequestException('Falta la lista.');
+    return this.leer((c) => reporteLista(c, f, listaId));
   }
 
   /** Ventas › Variaciones (14/10/2026): todas las sucursales; la pantalla filtra y agrupa. */
@@ -490,8 +499,18 @@ export class VariacionesController {
   @Get() variaciones(@Query() q: any) { return this.svc.variaciones(q); }
 }
 
+/** Ventas › ESPECIAL X3 › Ventas (18/12/2026): con la misma llave que la sección X3. */
+@Controller('ventas-de-lista')
+@Permiso('compras.productos')
+export class VentasDeListaController {
+  constructor(private readonly svc: MetricasService) {}
+
+  /** `?listaId=29&desde=&hasta=&sucursalId=` */
+  @Get() ventas(@Query() q: any) { return this.svc.ventasDeLista(q); }
+}
+
 @Module({
-  controllers: [MetricasController, MontosProveedoresController, StockValorizadoController, QuiebresStockController, VariacionesController],
+  controllers: [MetricasController, MontosProveedoresController, StockValorizadoController, QuiebresStockController, VariacionesController, VentasDeListaController],
   providers: [MetricasService],
   exports: [MetricasService],
 })
