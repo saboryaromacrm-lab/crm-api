@@ -378,6 +378,44 @@ export class ProveedoresService {
     return this.cuentas(proveedorId);
   }
 
+  /*
+   * UNA CUENTA SUELTA (17/12/2026, pedido de Lucas: agregar o editar la cuenta
+   * desde el mismo pago, sin ir a la ficha). Agregar no pisa las demás (el `PUT`
+   * de arriba reemplaza la lista entera); editar conserva el id, así el depósito
+   * pedido o la cuenta disponible que la usan siguen apuntando a ella.
+   */
+  private datosCuenta(f: any) {
+    const cbuAlias = String(f?.cbuAlias ?? '').trim().slice(0, 120);
+    if (!cbuAlias) throw new BadRequestException('Escribí el CBU o el alias.');
+    return {
+      cbuAlias,
+      titular: String(f?.titular ?? '').trim().slice(0, 120),
+      descripcion: String(f?.descripcion ?? '').trim().slice(0, 100),
+    };
+  }
+
+  async agregarCuenta(proveedorId: number, f: any) {
+    await this.get(proveedorId);
+    const v = this.datosCuenta(f);
+    return this.db.transaction(async (tx) => {
+      const actuales = await tx.select().from(proveedorCuentas).where(eq(proveedorCuentas.proveedorId, proveedorId));
+      const ya = actuales.find((c) => c.cbuAlias === v.cbuAlias);
+      if (ya) return ya;
+      if (actuales.length >= 5) throw new BadRequestException('Hasta 5 cuentas bancarias por proveedor: editá una de las que tiene.');
+      const [nueva] = await tx.insert(proveedorCuentas).values({ proveedorId, ...v }).returning();
+      return nueva;
+    });
+  }
+
+  async editarCuenta(proveedorId: number, cuentaId: number, f: any) {
+    const v = this.datosCuenta(f);
+    const actuales = await this.db.select().from(proveedorCuentas).where(eq(proveedorCuentas.proveedorId, proveedorId));
+    if (!actuales.some((c) => c.id === cuentaId)) throw new NotFoundException('Esa cuenta no es de este proveedor.');
+    if (actuales.some((c) => c.id !== cuentaId && c.cbuAlias === v.cbuAlias)) throw new BadRequestException('Ese CBU o alias ya está en otra de sus cuentas.');
+    const [c] = await this.db.update(proveedorCuentas).set(v).where(eq(proveedorCuentas.id, cuentaId)).returning();
+    return c;
+  }
+
   /* ---------------------------- PERCEPCIONES ---------------------------- *
    * Las que ESTE proveedor suele cobrar. Se configuran una vez acá y después
    * la carga de la factura las ofrece con un tilde: el mismo proveedor a veces
@@ -604,6 +642,14 @@ export class ProveedoresController {
   @Permiso('compras.proveedores', 'gastos.proveedores', 'proveedores.padron')
   @Put(':id/cuentas') setCuentas(@Param('id', ParseIntPipe) id: number, @Body() body: any) {
     return this.svc.setCuentas(id, body?.cuentas ?? body);
+  }
+  @Permiso('compras.proveedores', 'gastos.proveedores', 'proveedores.padron')
+  @Post(':id/cuentas') agregarCuenta(@Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.svc.agregarCuenta(id, body);
+  }
+  @Permiso('compras.proveedores', 'gastos.proveedores', 'proveedores.padron')
+  @Patch(':id/cuentas/:cuentaId') editarCuenta(@Param('id', ParseIntPipe) id: number, @Param('cuentaId', ParseIntPipe) cuentaId: number, @Body() body: any) {
+    return this.svc.editarCuenta(id, cuentaId, body);
   }
   /*
    * LAS LECTURAS QUEDAN ABIERTAS Y LAS ESCRITURAS PIDEN PERMISO.

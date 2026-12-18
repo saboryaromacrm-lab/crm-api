@@ -268,6 +268,8 @@ export class AnularPagoDto {
   @IsString({ message: 'Escribí por qué se anula el pago.' })
   @Matches(/\S/, { message: 'Escribí por qué se anula el pago.' })
   @MaxLength(300) motivo!: string;
+  /** Anular aunque esté aplicado (18/12/2026): primero se desaplica y esos documentos vuelven a deber. */
+  @IsOptional() @IsBoolean() desaplicar?: boolean;
 }
 
 /**
@@ -2188,12 +2190,15 @@ export class PagosProveedorService implements OnApplicationBootstrap {
   /**
    * Anular el pago. Dos candados:
    *   · Si tiene imputaciones, primero se desaplican — anular por arriba
-   *     dejaría facturas figurando como pagadas sin pago detrás.
+   *     dejaría facturas figurando como pagadas sin pago detrás. Con
+   *     `desaplicar` (18/12/2026, pedido de Lucas desde el estado de cuenta)
+   *     se hace acá mismo, en la misma transacción: los documentos vuelven a
+   *     deber y el pago se anula; sin él, se rechaza como siempre.
    *   · Si salió de un turno YA CERRADO no se puede: el arqueo se firmó con
    *     ese egreso adentro. La corrección va como ingreso de caja del turno
    *     actual, dejando rastro de las dos operaciones.
    */
-  async anular(id: number, motivo?: string, opts?: OpcionesCashflow) {
+  async anular(id: number, motivo?: string, opts?: OpcionesCashflow, desaplicar = false) {
     /* Si salió de la caja del dueño (Cash Flow), se anula desde ahí: si no, el
      * egreso del libro seguía vivo con el pago ya anulado (auditoría 5/10). */
     await exigirFueraDeCashflow(this.db, { pagoId: id }, 'Este pago', opts);
@@ -2225,7 +2230,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
         );
       }
       if (p.aplicado > EPS) {
-        throw new BadRequestException('El pago está aplicado a un documento: desaplicalo antes de anularlo.');
+        if (!desaplicar) throw new BadRequestException('El pago está aplicado a un documento: desaplicalo antes de anularlo.');
+        const imps = await tx.select().from(proveedorImputaciones).where(eq(proveedorImputaciones.pagoId, id));
+        for (const imp of imps) await this.borrarImputacion(tx, imp);
       }
 
       if (p.cajaMovimientoId) {
@@ -2496,7 +2503,7 @@ export class PagosProveedorController {
   }
   @Post(':id/anular') async anular(@Param('id', ParseIntPipe) id: number, @Body() dto: AnularPagoDto, @Auth() auth: Sesion) {
     await this.exigirPropio(id, auth);
-    return this.svc.anular(id, dto.motivo);
+    return this.svc.anular(id, dto.motivo, undefined, dto.desaplicar === true);
   }
   @Patch(':id/destino') @Permiso(...ADMIN_PAGOS) destino(@Param('id', ParseIntPipe) id: number, @Body() dto: CambiarDestinoDto) {
     return this.svc.cambiarDestino(id, dto.destino);
