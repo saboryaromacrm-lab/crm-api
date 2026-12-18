@@ -37,8 +37,65 @@ function base(f: Filtro, listaId: number) {
 /** Con IVA, como se cobra: el subtotal del renglón es neto. */
 const CON_IVA = `vi.subtotal * (1 + coalesce(vi.iva, 0) / 100.0)`;
 
+/** Tope de tickets «se escapó la X3» en la lista: los números cuentan todos. */
+export const MAX_PERDIDAS = 200;
+
+/**
+ * LOS QUE PODÍAN Y NO (18/12/2026, revisión de punta a punta de la X3): la caja
+ * no aplica la lista sola, la aplica el cajero con «Aplicar X3». Esto busca los
+ * tickets donde el cliente llevó el mínimo de un producto que HOY está en la
+ * lista y se cobró a precio de góndola (`lista_origen = 'base'`, sin oferta).
+ * Con «se combinan sabores» suma por marca; no mira que el precio X3 sea el
+ * mismo entre sabores, así que es un «posible», no una certeza. Los productos
+ * se toman como están hoy en la lista: uno agregado después cuenta para atrás.
+ */
+async function perdidas(c: PoolClient, f: Filtro, listaId: number) {
+  const b = base(f, listaId);
+  const { rows } = await c.query(
+    `WITH lx AS (
+       SELECT pl.producto_id, max(pl.unidades_minimas)::float8 AS minimo
+       FROM producto_listas pl WHERE pl.lista_id = $3 AND pl.presentacion_id IS NULL AND pl.unidades_minimas > 1
+       GROUP BY 1),
+     cmb AS (SELECT coalesce(combina_marca, false) AS combina FROM listas_venta WHERE id = $3),
+     it AS (
+       SELECT v.id AS venta_id, vi.id AS item_id, vi.producto_id, pr.nombre, vi.cantidad::float8 AS cantidad,
+         (${CON_IVA})::float8 AS total, lx.minimo,
+         CASE WHEN (SELECT combina FROM cmb) AND pr.marca_id IS NOT NULL THEN 'm' || pr.marca_id ELSE 'p' || vi.producto_id END AS grupo
+       FROM ventas v JOIN venta_items vi ON vi.venta_id = v.id
+         JOIN lx ON lx.producto_id = vi.producto_id
+         JOIN productos pr ON pr.id = vi.producto_id
+       WHERE ${VALIDA} AND NOT ${NOTA} AND ${b.periodo}
+         AND vi.presentacion_id IS NULL AND coalesce(vi.lista_id, 0) <> $3
+         AND vi.lista_origen = 'base' AND vi.oferta_id IS NULL),
+     g AS (SELECT venta_id, grupo FROM it GROUP BY 1, 2 HAVING sum(cantidad) >= max(minimo))
+     SELECT v.id, v.fecha, v.tipo::text AS tipo, v.punto_venta, v.numero, v.total::float8 AS total_ticket,
+       coalesce(s.nombre, '') AS sucursal, coalesce(u.nombre, '') AS usuario,
+       json_agg(json_build_object('productoId', it.producto_id, 'nombre', it.nombre, 'cantidad', it.cantidad, 'total', it.total) ORDER BY it.item_id) AS renglones
+     FROM g JOIN it ON it.venta_id = g.venta_id AND it.grupo = g.grupo
+       JOIN ventas v ON v.id = g.venta_id
+       LEFT JOIN sucursales s ON s.id = v.sucursal_id
+       LEFT JOIN usuarios u ON u.id = v.usuario_id
+     GROUP BY v.id, s.nombre, u.nombre
+     ORDER BY v.fecha DESC`,
+    b.params,
+  );
+  const filas = rows.map((x) => ({
+    id: x.id, fecha: x.fecha, tipo: x.tipo, puntoVenta: x.punto_venta, numero: x.numero,
+    totalTicket: r2(N(x.total_ticket)), sucursal: x.sucursal, usuario: x.usuario,
+    renglones: (x.renglones ?? []).map((r: any) => ({ productoId: r.productoId, nombre: r.nombre, cantidad: r2(N(r.cantidad)), total: r2(N(r.total)) })),
+  }));
+  return {
+    tickets: filas.length,
+    unidades: r2(filas.reduce((a, x) => a + x.renglones.reduce((s, r) => s + r.cantidad, 0), 0)),
+    cobrado: r2(filas.reduce((a, x) => a + x.renglones.reduce((s, r) => s + r.total, 0), 0)),
+    ventas: filas.slice(0, MAX_PERDIDAS),
+    hayMas: filas.length > MAX_PERDIDAS,
+  };
+}
+
 export async function reporteLista(c: PoolClient, f: Filtro, listaId: number) {
   const b = base(f, listaId);
+  const seEscaparon = await perdidas(c, f, listaId);
   const [lista, resumen, todos, dias, productos, sucursales, vendedores, ventas] = await Promise.all([
     c.query('SELECT id, nombre FROM listas_venta WHERE id = $1', [listaId]),
     c.query(
@@ -172,5 +229,6 @@ export async function reporteLista(c: PoolClient, f: Filtro, listaId: number) {
       detalle: x.detalle ?? '',
     })),
     hayMas: ventas.rows.length > MAX_VENTAS,
+    seEscaparon,
   };
 }
