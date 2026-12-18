@@ -2410,6 +2410,13 @@ export class CafeteriaService {
   }
 
   async comprasDelCafe(q: { desde?: string; hasta?: string }) {
+    /* Kilos del renglón: los del papel (fiambres, hormas); el granel se compra por kg; un paquete fraccionado, por su tamaño. */
+    const kilosDelRenglon = (it: any): number | null => {
+      if (Number(it.kgPapel) > 0) return r3(Number(it.kgPapel));
+      if (it.tamKg != null) return r3(Number(it.cantidad) * Number(it.tamKg));
+      if (it.tipoProd === 'granel') return r3(Number(it.cantidad));
+      return null;
+    };
     const desde = fechaLocal(q.desde);
     const hasta = fechaLocal(q.hasta);
     if (hasta) hasta.setHours(23, 59, 59, 999);
@@ -2452,7 +2459,7 @@ export class CafeteriaService {
         nombre: productos.nombre, codigoPropio: productos.codigoPropio, tipoProd: productos.tipo,
         tamKg: presentaciones.tamKg, cantidad: comprobanteItems.cantidad,
         costoUnitario: comprobanteItems.costoUnitario, descuento: comprobanteItems.descuento,
-        subtotal: comprobanteItems.subtotal, iva: comprobanteItems.iva,
+        subtotal: comprobanteItems.subtotal, iva: comprobanteItems.iva, kgPapel: comprobanteItems.kgPapel,
       }).from(comprobanteItems)
         .innerJoin(productos, eq(productos.id, comprobanteItems.productoId))
         .leftJoin(presentaciones, eq(presentaciones.id, comprobanteItems.presentacionId))
@@ -2494,6 +2501,8 @@ export class CafeteriaService {
           unidad: unidadDe(it), cantidad: r3(signo * Number(it.cantidad)),
           costoUnitario: r2(Number(it.costoUnitario)), descuento: Number(it.descuento) || 0,
           iva: Number(it.iva) || 0, subtotal, aCuenta,
+          /** Los kilos del renglón si se saben (18/12/2026, para el precio por kg): los del papel, o el granel. */
+          kg: kilosDelRenglon(it),
         };
       });
       return {

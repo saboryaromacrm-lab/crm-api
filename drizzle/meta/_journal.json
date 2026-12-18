@@ -1856,6 +1856,13 @@
       "when": 1798502400000,
       "tag": "0264_depositos_controlados_al_subir",
       "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1798588800000,
+      "tag": "0265_kilos_bondiola_paladini",
+      "breakpoints": true
     }
   ]
 }
