@@ -93,9 +93,61 @@ async function perdidas(c: PoolClient, f: Filtro, listaId: number) {
   };
 }
 
+/** 'AAAA-MM-DD' ± días, sin husos (mediodía UTC: ningún cambio de hora corre el día). */
+const masDias = (iso: string, n: number) => {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+/** El período anterior del mismo largo, pegado al pedido: 1–18/12 → 13–30/11. */
+export function periodoAnterior(desde: string, hasta: string) {
+  const largo = Math.round((Date.parse(`${hasta}T12:00:00Z`) - Date.parse(`${desde}T12:00:00Z`)) / 86_400_000) + 1;
+  const h = masDias(desde, -1);
+  return { desde: masDias(h, -(largo - 1)), hasta: h };
+}
+
+/**
+ * CUÁNTO ES LA LISTA DE LA VENTA TOTAL (18/12/2026, pedido de Lucas: «cuánto
+ * me representa de la venta total, para saber si realmente está creciendo o no
+ * con respecto a la venta total»). Dos porcentajes, día por día:
+ *  · de TODA la venta del período (con IVA, las devoluciones restan), y
+ *  · de lo que se vendió de los productos que HOY están en la lista: de cada
+ *    $100 de esos productos, cuántos salieron con la lista. Ese dice si la
+ *    promo prende entre los que la tienen a mano; el primero, cuánto pesa en el
+ *    negocio.
+ */
+async function participacion(c: PoolClient, f: Filtro, listaId: number) {
+  const b = base(f, listaId);
+  const { rows } = await c.query(
+    `WITH lx AS (SELECT DISTINCT producto_id FROM producto_listas WHERE lista_id = $3 AND presentacion_id IS NULL)
+     SELECT to_char((v.fecha AT TIME ZONE '${ZONA}')::date, 'YYYY-MM-DD') AS dia,
+       coalesce(sum(${CON_IVA} * ${SIGNO}), 0)::float8 AS total,
+       coalesce(sum(${CON_IVA} * ${SIGNO}) FILTER (WHERE vi.lista_id = $3), 0)::float8 AS lista,
+       coalesce(sum(${CON_IVA} * ${SIGNO}) FILTER (WHERE vi.presentacion_id IS NULL AND vi.producto_id IN (SELECT producto_id FROM lx)), 0)::float8 AS productos
+     FROM ventas v JOIN venta_items vi ON vi.venta_id = v.id
+     WHERE ${VALIDA} AND ${b.periodo}
+     GROUP BY 1 ORDER BY 1`,
+    b.params,
+  );
+  const porc = (a: number, de: number) => (de > 0 ? r2((a / de) * 100) : null);
+  const serie = rows.map((x) => {
+    const total = r2(N(x.total));
+    const lista = r2(N(x.lista));
+    const productos = r2(N(x.productos));
+    return { dia: x.dia, total, lista, productos, porcVenta: porc(lista, total), porcProductos: porc(lista, productos) };
+  });
+  const total = r2(serie.reduce((a, x) => a + x.total, 0));
+  const lista = r2(serie.reduce((a, x) => a + x.lista, 0));
+  const productos = r2(serie.reduce((a, x) => a + x.productos, 0));
+  return { desde: f.desde, hasta: f.hasta, total, lista, productos, porcVenta: porc(lista, total), porcProductos: porc(lista, productos), serie };
+}
+
 export async function reporteLista(c: PoolClient, f: Filtro, listaId: number) {
   const b = base(f, listaId);
   const seEscaparon = await perdidas(c, f, listaId);
+  const parte = await participacion(c, f, listaId);
+  const { serie: _s, ...parteAnterior } = await participacion(c, { ...f, ...periodoAnterior(f.desde, f.hasta) }, listaId);
   const [lista, resumen, todos, dias, productos, sucursales, vendedores, ventas] = await Promise.all([
     c.query('SELECT id, nombre FROM listas_venta WHERE id = $1', [listaId]),
     c.query(
@@ -230,5 +282,6 @@ export async function reporteLista(c: PoolClient, f: Filtro, listaId: number) {
     })),
     hayMas: ventas.rows.length > MAX_VENTAS,
     seEscaparon,
+    participacion: { ...parte, anterior: parteAnterior },
   };
 }
