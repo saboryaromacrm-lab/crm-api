@@ -29,7 +29,9 @@ import { etiquetaDoc } from '../common/documentos';
 import { VENTANA_OTRA_MITAD, netoPorProducto, sinSuOtraMitad, tipoDeLaOtraMitad } from './otra-mitad';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
 import { DiferenciasModule, DiferenciasService } from '../proveedores/diferencias.module';
-import { ajustePorAnulacion, fechaDeCuenta, finalCafeteria, importeEnCuenta } from '../cafeteria/cuenta';
+import {
+  ajustePorAnulacion, compensarFleteCerrado, fechaDeCuenta, finalCafeteria, fleteCoffitCerrado, importeEnCuenta,
+} from '../cafeteria/cuenta';
 import { normalizarPuntoVenta } from '../facturas/comun';
 import { InventarioModule } from '../inventario/inventario.module';
 import { InventarioService } from '../inventario/inventario.service';
@@ -1588,6 +1590,11 @@ export class ComprobantesService {
     }
 
     const id = await this.db.transaction(async (tx) => {
+      /* Un papel más en la entrega cambia el reparto de su flete: si ya estaba en un mes cerrado de Coffit, va la diferencia (18/12/2026). */
+      const entregaFlete = estado === 'confirmado' && (TIPOS_CON_FLETE as readonly string[]).includes(dto.tipo)
+        ? { proveedorId: prov.id, fechas: [dto.fecha ? new Date(dto.fecha.length <= 10 ? `${dto.fecha}T00:00:00` : dto.fecha) : new Date()] }
+        : null;
+      const fleteAntes = entregaFlete ? await fleteCoffitCerrado(tx, entregaFlete) : null;
       /*
        * EL TOPE DE LA NOTA DE CRÉDITO (26/9/2026), con la factura tomada: dos
        * notas a la vez no pueden pasarse entre las dos. Una NC no resta más
@@ -1835,6 +1842,7 @@ export class ComprobantesService {
       if (dto.fletes?.length && (TIPOS_CON_FLETE as readonly string[]).includes(dto.tipo)) {
         await vincularFletes(tx, c.id, prov.id, dto.fletes);
       }
+      if (entregaFlete && fleteAntes) await compensarFleteCerrado(tx, fleteAntes, entregaFlete, `la carga de ${etiquetaDoc(c)}`, dto.usuarioId);
       return c.id;
     });
     // La evolución de precios se registra DESPUÉS del commit: dentro de la
@@ -2398,6 +2406,9 @@ export class ComprobantesService {
         });
       }
 
+      /* Lo que el flete de su entrega ya le cobró a Coffit en un mes cerrado (18/12/2026), para devolver la diferencia. */
+      const entregaFlete = { proveedorId: c.proveedorId, fechas: [c.fecha] };
+      const fleteAntes = await fleteCoffitCerrado(tx, entregaFlete);
       /* Sus fletes (0244) vuelven a esperar papel: se vinculan al cargarlo de nuevo. */
       await desvincularFletes(tx, c.id);
       /* Sus diferencias de entrega se anulan y lo que resolvió vuelve a quedar pendiente (0248). */
@@ -2459,6 +2470,8 @@ export class ComprobantesService {
           usuarioId: dto.usuarioId ?? null,
         });
       }
+      /* El flete de lo de Coffit que el cierre ya contó: lo que se va, vuelve como ajuste en el mes abierto. */
+      await compensarFleteCerrado(tx, fleteAntes, entregaFlete, `la anulación de ${etiquetaDoc(c)}`, dto.usuarioId);
       return { c: anulado, plan, tocados };
     });
 
@@ -2606,6 +2619,12 @@ export class ComprobantesService {
     const fechaRemito = c.fecha instanceof Date ? c.fecha.toISOString().slice(0, 10) : String(c.fecha).slice(0, 10);
 
     await this.db.transaction(async (tx) => {
+      /* Facturar el remito cambia su entrega (el importe, y el día si la factura trae otra fecha): el flete de un mes cerrado de Coffit se compensa (18/12/2026). */
+      const entregaFlete = {
+        proveedorId: c.proveedorId,
+        fechas: [c.fecha, ...(dto.fecha ? [new Date(dto.fecha.length <= 10 ? `${dto.fecha}T00:00:00` : dto.fecha)] : [])],
+      };
+      const fleteAntes = await fleteCoffitCerrado(tx, entregaFlete);
       // etiquetaDoc ya dice "Remito A 0001-…": no se repite la palabra.
       const rastro = `Nace del ${etiquetaRemito} (${fechaRemito}): la mercadería ya había ingresado — el stock no se vuelve a mover.`;
       const [actualizado] = await tx.update(comprobantes).set({
@@ -2728,6 +2747,7 @@ export class ComprobantesService {
           .returning({ id: facturaLecturas.id });
         if (cerrada.length) await tx.delete(facturaArchivos).where(eq(facturaArchivos.lecturaId, dto.lecturaId));
       }
+      await compensarFleteCerrado(tx, fleteAntes, entregaFlete, `la factura del ${etiquetaRemito}`, dto.usuarioId);
     });
 
     // La evolución de precios, DESPUÉS del commit (igual que en el alta).

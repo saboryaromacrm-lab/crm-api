@@ -42,6 +42,7 @@ import {
 } from 'class-validator';
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, sql } from 'drizzle-orm';
 import { fechaLocal } from '../common/documentos';
+import { FLETE_COFFIT_DESDE, fletesDeEntregas, fletesPorProveedor, parteDelFlete } from '../gastos/fletes';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { Auth, ClaveServicio, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { PERMISO_METRICAS_CAFE, soloSuSucursal, tienePermiso, veMetricasDelCafe } from '../auth/auth.guard';
@@ -2431,7 +2432,7 @@ export class CafeteriaService {
 
     const cabecera = {
       id: comprobantes.id, tipo: comprobantes.tipo, letra: comprobantes.letra, puntoVenta: comprobantes.puntoVenta,
-      numero: comprobantes.numero, fecha: comprobantes.fecha, proveedor: proveedores.nombre,
+      numero: comprobantes.numero, fecha: comprobantes.fecha, proveedor: proveedores.nombre, proveedorId: comprobantes.proveedorId,
       sucursal: sucursales.nombre, subtotalNeto: comprobantes.subtotalNeto, total: comprobantes.total,
       percepcionesTotal: comprobantes.percepcionesTotal,
       netoCafeteria: comprobantes.netoCafeteria, finalCafeteria: comprobantes.finalCafeteria,
@@ -2453,6 +2454,11 @@ export class CafeteriaService {
       sinIvaHasta(this.db),
     ]);
     const ids = [...docs, ...remitos].map((d) => d.id);
+    /* EL FLETE (18/12/2026): el de la entrega de cada papel y, si no tiene, si su proveedor suele traerlo. */
+    const [fletes, porProveedor] = await Promise.all([
+      fletesDeEntregas(this.db as any, ids),
+      fletesPorProveedor(this.db as any, [...new Set([...docs, ...remitos].map((d) => Number(d.proveedorId)))]),
+    ]);
     const items = ids.length
       ? await this.db.select({
         comprobanteId: comprobanteItems.comprobanteId, productoId: comprobanteItems.productoId,
@@ -2492,6 +2498,8 @@ export class CafeteriaService {
       const pesos = filas.map((it) => Number(it.subtotal) * (conIva ? 1 + (Number(it.iva) || 0) / 100 + perc : 1));
       const totalPesos = pesos.reduce((a, x) => a + x, 0);
       let repartido = 0;
+      /* El flete de su entrega: cada renglón carga el % sobre lo que vale con IVA (sin percepciones). */
+      const fe = fletes.get(d.id);
       const items = filas.map((it, i) => {
         const subtotal = r2(signo * Number(it.subtotal));
         const aCuenta = i === filas.length - 1 ? r2(cuenta - repartido) : r2(cuenta * (totalPesos ? pesos[i] / totalPesos : 0));
@@ -2503,6 +2511,10 @@ export class CafeteriaService {
           iva: Number(it.iva) || 0, subtotal, aCuenta,
           /** Los kilos del renglón si se saben (18/12/2026, para el precio por kg): los del papel, o el granel. */
           kg: kilosDelRenglon(it),
+          /** Lo que le toca de flete a este renglón (18/12/2026): el % de la entrega sobre lo que vale con IVA. */
+          flete: fe && d.tipo !== 'nota_credito'
+            ? r2(signo * parteDelFlete(fe.flete, Number(it.subtotal) * (1 + (Number(it.iva) || 0) / 100), fe.finalEntrega))
+            : 0,
         };
       });
       return {
@@ -2512,7 +2524,32 @@ export class CafeteriaService {
         /** Toda la factura es de Coffit: su parte es el neto entero. */
         todo: Math.abs(Number(d.netoCafeteria) - Number(d.subtotalNeto)) < 0.02,
         items,
+        ...fleteDelPapel(d, items),
       };
+    };
+    /*
+     * EL FLETE DEL PAPEL (18/12/2026). `flete`: el de su entrega, el % (que se le suma al
+     * costo de cada producto) y lo que le toca a Coffit; `cobrado` = entra a su cuenta (papeles
+     * desde el 17/11). Sin flete, `sinFlete` dice si hay uno esperando su factura o si el
+     * proveedor suele venir con flete, para saber si falta cargarlo.
+     */
+    const fechaIso = (f: any) => new Date(f).toLocaleDateString('sv-SE', { timeZone: 'America/Argentina/Buenos_Aires' });
+    const fleteDelPapel = (d: any, items: any[]) => {
+      const e = fletes.get(d.id);
+      if (e) {
+        return {
+          flete: {
+            entrega: e.flete, pct: e.pct, transportes: e.transportes,
+            /** Lo de Coffit: la suma de lo de sus renglones. */
+            coffit: r2(items.reduce((a, it) => a + it.flete, 0)),
+            cobrado: d.tipo !== 'remito' && d.tipo !== 'nota_credito' && fechaIso(d.fecha) >= FLETE_COFFIT_DESDE,
+          },
+          sinFlete: null,
+        };
+      }
+      if (d.tipo === 'nota_credito' || d.tipo === 'nota_debito') return { flete: null, sinFlete: null };
+      const p = porProveedor.get(Number(d.proveedorId));
+      return { flete: null, sinFlete: { habituales: p?.habituales ?? 0, esperando: p?.esperando ?? [] } };
     };
     const documentos = docs.map((d) => armar(d, signoDe(d.tipo)));
 
@@ -2543,6 +2580,7 @@ export class CafeteriaService {
     return {
       documentos,
       articulos,
+      fleteDesde: FLETE_COFFIT_DESDE,
       remitos: remitos.map((d) => armar(d, 1)),
       total: r2(documentos.reduce((a, d) => a + d.cuenta, 0)),
       facturas: documentos.filter((d) => d.tipo === 'factura' || d.tipo === 'liquidacion').length,

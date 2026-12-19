@@ -1863,6 +1863,13 @@
       "when": 1798588800000,
       "tag": "0265_kilos_bondiola_paladini",
       "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1798675200000,
+      "tag": "0266_flete_a_coffit",
+      "breakpoints": true
     }
   ]
 }

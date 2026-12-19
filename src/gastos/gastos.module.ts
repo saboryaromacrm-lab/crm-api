@@ -30,7 +30,7 @@ import { and, asc, desc, eq, gte, inArray, lte, ne, or, sql } from 'drizzle-orm'
 import { MAX_BYTES_COMPROBANTE, enviarComprobante, leerComprobante, nombreSeguro } from '../common/archivos';
 import { fechaLocal } from '../common/documentos';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
-import { ajustePorAnulacion, fechaDeCuenta, importeEnCuenta } from '../cafeteria/cuenta';
+import { ajustePorAnulacion, exigirFleteCoffitAbierto, fechaDeCuenta, fleteCoffitCerrado, importeEnCuenta } from '../cafeteria/cuenta';
 import { DRIZZLE, Database } from '../db/drizzle';
 import {
   auditoria, comprobantes, gastoAdjuntos, gastoCategorias, gastos, gastoItems, gastosRecurrentes, proveedores, sucursales, usuarios,
@@ -398,6 +398,17 @@ const hastaAlDarDeBaja = (desde: string) => {
 };
 
 /* ------------------------------- Servicio ------------------------------- */
+
+/**
+ * Lo que le cobra cada renglón de flete atado (18/12/2026): a qué papel va y cuánto cuesta
+ * con IVA (su parte de neto + IVA del gasto). Si no cambia, editar el gasto no toca la cuenta de Coffit.
+ */
+function huellaFletes(items: { c: number | null | undefined; monto: number }[], netoMasIva: number): string {
+  const suma = items.reduce((a, i) => a + Number(i.monto || 0), 0);
+  return items.filter((i) => i.c)
+    .map((i) => `${i.c}:${suma ? Math.round(Number(i.monto) * Math.abs(netoMasIva) / suma * 100) / 100 : 0}`)
+    .sort().join('|');
+}
 
 @Injectable()
 export class GastosService {
@@ -953,7 +964,7 @@ export class GastosService {
   async asignarFletes(dto: AsignarFletesDto) {
     const ids = [...new Set(dto.renglones.map((r) => r.itemId))];
     if (!ids.length) throw new BadRequestException('No indicaste ningún renglón.');
-    const actuales = await this.db.select({ id: gastoItems.id, concepto: gastoItems.concepto, estado: gastos.estado })
+    const actuales = await this.db.select({ id: gastoItems.id, concepto: gastoItems.concepto, estado: gastos.estado, papel: gastoItems.fleteComprobanteId })
       .from(gastoItems).innerJoin(gastos, eq(gastos.id, gastoItems.gastoId)).where(inArray(gastoItems.id, ids));
     const porId = new Map(actuales.map((a) => [a.id, a]));
     for (const r of dto.renglones) {
@@ -962,6 +973,8 @@ export class GastosService {
       if (a.estado === 'anulado') throw new BadRequestException(`«${a.concepto}» es de un gasto anulado.`);
     }
     const listos = await this.resolverFletes(dto.renglones.map((r) => ({ ...r, concepto: porId.get(r.itemId)!.concepto })), null);
+    const cambian = listos.filter((r) => (r.fleteComprobanteId ?? null) !== (porId.get(r.itemId)!.papel ?? null)).map((r) => r.itemId);
+    if (cambian.length) await exigirFleteCoffitAbierto(this.db, { itemIds: cambian }, 'cambiar de qué factura fue este flete');
     await this.db.transaction(async (tx) => {
       for (const r of listos) {
         await tx.update(gastoItems).set({
@@ -1401,9 +1414,27 @@ export class GastosService {
           impInternos: conRenglones.impInternos, percDgi: conRenglones.percDgi, percDgr: conRenglones.percDgr,
           total: conRenglones.total, descripcion: conRenglones.descripcion,
         });
+        /* El flete que ya cobró su parte a Coffit en un período cerrado no se toca (si cambia
+         * lo que le toca: a qué papel va o cuánto cuesta); el que sigue atado al mismo papel
+         * conserva el día en que se ató (18/12/2026). */
+        const viejos = await this.db.select({ c: gastoItems.fleteComprobanteId, en: gastoItems.fleteVinculadoEn, monto: gastoItems.monto })
+          .from(gastoItems).where(eq(gastoItems.gastoId, id));
+        const nuevos = conRenglones.items as any[];
+        if (huellaFletes(viejos, g.neto + g.iva) !== huellaFletes(nuevos.map((i) => ({ c: i.fleteComprobanteId, monto: i.monto })), conRenglones.neto + conRenglones.iva)) {
+          await exigirFleteCoffitAbierto(this.db, { gastoId: id }, 'cambiar los renglones de este flete');
+        }
+        const atados = new Map<number, Date>();
+        for (const v of viejos) {
+          if (v.c && v.en && (!atados.has(v.c) || v.en < atados.get(v.c)!)) atados.set(v.c, v.en);
+        }
         await this.db.delete(gastoItems).where(eq(gastoItems.gastoId, id));
-        await this.db.insert(gastoItems).values(conRenglones.items.map((i) => ({ ...i, gastoId: id })));
+        await this.db.insert(gastoItems).values(conRenglones.items.map((i: any) => ({
+          ...i, gastoId: id, fleteVinculadoEn: i.fleteComprobanteId ? atados.get(i.fleteComprobanteId) ?? null : null,
+        })));
       } else if (tocaImportes(dto)) {
+        if ((dto.neto != null && Math.abs(dto.neto - Math.abs(g.neto)) > 0.009) || (dto.iva != null && Math.abs(dto.iva - Math.abs(g.iva)) > 0.009)) {
+          await exigirFleteCoffitAbierto(this.db, { gastoId: id }, 'cambiar el importe de este flete');
+        }
         /*
          * Sin renglones se parchea campo a campo, y el pie se reconstruye
          * ENTERO: `otros` es la suma de los tres más lo no detallado, así que
@@ -1550,7 +1581,12 @@ export class GastosService {
         : 'Tiene pagos registrados: revertilos primero — la plata que salió tiene que quedar rastreable.');
     }
     const nota = (motivo ?? '').trim().slice(0, 300);
+    /* Su flete ya le cobró a Coffit (18/12/2026): si fue en un período cerrado, se devuelve con un ajuste. */
+    const flete = await fleteCoffitCerrado(this.db, { gastoId: id });
     await this.db.transaction(async (tx) => {
+      if (flete.fecha && flete.importe) {
+        await ajustePorAnulacion(tx, { fechaCuenta: flete.fecha, efecto: flete.importe, documento: `un flete (gasto #${id})`, usuarioId: opts?.usuarioId ?? null });
+      }
       await tx.update(gastos).set({
         estado: 'anulado',
         observaciones: nota ? `${g.observaciones ? `${g.observaciones}\n` : ''}Anulado: ${nota}` : g.observaciones,

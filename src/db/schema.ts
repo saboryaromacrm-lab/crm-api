@@ -3344,6 +3344,8 @@ export const gastoItems = pgTable('gasto_items', {
   fleteProveedorId: integer('flete_proveedor_id').references((): AnyPgColumn => proveedores.id, { onDelete: 'set null' }),
   fleteComprobanteId: integer('flete_comprobante_id').references((): AnyPgColumn => comprobantes.id, { onDelete: 'set null' }),
   fleteReferencia: text('flete_referencia').notNull().default(''),
+  /** Cuándo quedó atado a su papel (0266, lo anota un trigger): ese día entra la parte de Coffit a su cuenta. */
+  fleteVinculadoEn: timestamp('flete_vinculado_en', { withTimezone: true }),
 }, (t) => ({
   ixGasto: index('ix_gasto_items_gasto').on(t.gastoId),
   ixFleteProveedor: index('ix_gasto_items_flete_proveedor').on(t.fleteProveedorId).where(sql`${t.fleteOrigen} = 'proveedor'`),

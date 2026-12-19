@@ -36,7 +36,7 @@ import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { esJefe } from '../auth/auth.guard';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
-import { fechaDeCuenta } from '../cafeteria/cuenta';
+import { compensarFleteCerrado, fechaDeCuenta, fleteCoffitCerrado } from '../cafeteria/cuenta';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
 import { etiquetaDoc } from '../common/documentos';
 import { CONDICION_TEXTO, LETRAS_POR_CONDICION } from '../comprobantes/comprobantes.module';
@@ -353,6 +353,10 @@ export class FacturasMesService {
         const sucursalId = [...porSuc].sort((a, b) => b[1] - a[1])[0][0];
         const netoEntregas = r2(entregas.reduce((a: number, c: any) => a + Number(c.subtotalNeto), 0));
 
+        /* Los remitos que pasan a liquidación (sin IVA) cambian lo que vale su entrega: el flete de un mes cerrado de Coffit se compensa (18/12/2026). */
+        const entregaFlete = { proveedorId: p.id, fechas: [...entregas.map((c: any) => new Date(c.fecha)), ...facturas.map((f: any) => new Date(f.fecha))] };
+        const fleteAntes = await fleteCoffitCerrado(tx, entregaFlete);
+
         const [cab] = await tx.insert(facturacionesMes).values({
           proveedorId: p.id, mes: dto.mes, sucursalId, netoDocumentos: netoEntregas,
           observaciones: String(dto.observaciones ?? '').trim(), usuarioId,
@@ -415,6 +419,7 @@ export class FacturasMesService {
             + (remitos.length ? ` · ${remitos.length} remito(s) pasaron a liquidación` : ''),
           usuarioId,
         }], tx);
+        await compensarFleteCerrado(tx, fleteAntes, entregaFlete, `las facturas de ${mesTexto}`, usuarioId);
         return cab.id;
       });
       return { ok: true, id: res, ...(await this.vista(proveedorId, dto.mes)) };

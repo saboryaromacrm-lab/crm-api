@@ -49,12 +49,13 @@
 import { BadRequestException } from '@nestjs/common';
 import { and, desc, eq, gt, inArray, ne, sql } from 'drizzle-orm';
 import { costoNetoEntry } from '../inventario/pricing';
+import { COFFIT_CON_IVA, FINAL_DEL_RENGLON, FINAL_DE_LA_ENTREGA, FLETE_COFFIT_DESDE } from '../gastos/fletes';
 import {
   coffitCierres, coffitMovimientos, comprobanteItems, comprobantes, envioCafeteriaItems, enviosCafeteria, presentaciones,
 } from '../db/schema';
 
 export type TipoLinea =
-  | 'compra' | 'envio' | 'dif_envio' | 'entrada' | 'dif_entrada' | 'gasto'
+  | 'compra' | 'flete' | 'envio' | 'dif_envio' | 'entrada' | 'dif_entrada' | 'gasto'
   | 'saldo_inicial' | 'pago' | 'compensacion' | 'ajuste' | 'marca_exclusivo' | 'pago_proveedor';
 
 export interface LineaCuenta {
@@ -72,7 +73,7 @@ export type Totales = { compras: number; envios: number; entradas: number; gasto
 export const TOTALES_VACIOS = (): Totales => ({ compras: 0, envios: 0, entradas: 0, gastos: 0, manuales: 0 });
 
 const GRUPO: Record<TipoLinea, keyof Totales> = {
-  compra: 'compras', envio: 'envios', dif_envio: 'envios', entrada: 'entradas', dif_entrada: 'entradas',
+  compra: 'compras', flete: 'compras', envio: 'envios', dif_envio: 'envios', entrada: 'entradas', dif_entrada: 'entradas',
   gasto: 'gastos', saldo_inicial: 'manuales', pago: 'manuales', compensacion: 'manuales', ajuste: 'manuales',
   marca_exclusivo: 'manuales', pago_proveedor: 'manuales',
 };
@@ -207,7 +208,39 @@ function unionCuenta(desde: Date | null, hasta: Date | null, modo: ModoCuenta = 
       coalesce(pr.nombre, 'Sin proveedor') || coalesce(nullif(' · ' || p.concepto, ' · '), ''),
       -p.importe
     from proveedor_pagos p left join proveedores pr on pr.id = p.proveedor_id
-    where p.estado = 'activo' and p.medio = 'pago_coffit'${rango(sql`p.fecha`)}`}`;
+    where p.estado = 'activo' and p.medio = 'pago_coffit'${rango(sql`p.fecha`)}
+    union all
+    select f.tipo, f.fecha, f.papel, f.documento, f.detalle, f.importe from (${lineasFlete()}) f where true${rango(sql`f.fecha`)}`}`;
+}
+
+/**
+ * EL FLETE DE LO DE COFFIT EN SU CUENTA (18/12/2026, ver `gastos/fletes.ts`): una línea por
+ * renglón de flete y por papel de Coffit de esa entrega (la factura A y la liquidación del
+ * mismo día, dos líneas); a cada papel le toca flete × lo suyo con IVA ÷ la entrega con IVA.
+ * Entra el día en que se ató (`flete_vinculado_en`) o en el que entró su papel, el más
+ * nuevo: un flete que se ata hoy a una factura de un mes cerrado entra hoy, y un papel que
+ * llega tarde trae su parte hoy sin mover la de los demás. Solo papeles desde
+ * `FLETE_COFFIT_DESDE`, en días de Argentina (lo de antes quedó en el ajuste a cero).
+ * `ref` es el renglón del flete; `papel`, el comprobante de Coffit (en la cuenta va `papel`: abre esa factura).
+ */
+function lineasFlete() {
+  const fc = sql`coalesce(c.cuenta_fecha, c.fecha)`;
+  return sql`
+    select 'flete'::text as tipo, greatest(${fc}, coalesce(i.flete_vinculado_en, ${fc})) as fecha, i.id as ref, c.id as papel,
+      'Flete ' || coalesce(nullif(t.nombre, ''), nullif(g.proveedor_texto, ''), 'transporte')
+        || case when coalesce(g.numero, '') <> '' then ' · ' || trim(coalesce(g.letra::text, '') || ' ' || g.numero) else '' end as documento,
+      'Trajo ' || pr.nombre || ' · ' || (case c.tipo when 'liquidacion' then 'Liq. ' else 'FA ' end)
+        || c.punto_venta || '-' || lpad(coalesce(c.numero, c.id)::text, 8, '0') as detalle,
+      ${FINAL_DEL_RENGLON} * least(1, coalesce(${COFFIT_CON_IVA}, 0) / nullif(${FINAL_DE_LA_ENTREGA}, 0)) as importe
+    from comprobantes c
+      join proveedores pr on pr.id = c.proveedor_id
+      join comprobantes p on p.proveedor_id = c.proveedor_id and p.fecha::date = c.fecha::date and p.estado = 'confirmado'
+       and p.tipo in ('factura', 'remito', 'liquidacion')
+      join gasto_items i on i.flete_comprobante_id = p.id and i.flete_origen = 'proveedor'
+      join gastos g on g.id = i.gasto_id and g.estado <> 'anulado'
+      left join proveedores t on t.id = g.proveedor_id
+    where c.estado = 'confirmado' and c.neto_cafeteria > 0 and c.tipo in ('factura', 'liquidacion')
+      and (c.fecha at time zone ${ZONA_AR})::date >= ${FLETE_COFFIT_DESDE}::date`;
 }
 
 const filasDe = (r: any) => (r?.rows ?? r) as any[];
@@ -302,18 +335,92 @@ export async function fechaDeCuenta(db: any, fecha: Date | null | undefined): Pr
  * anularlo no puede cambiar ese saldo. Se deja un AJUSTE de signo contrario en
  * el mes abierto, en la misma transacción. `efecto` es lo que el papel movía
  * la cuenta (+ = Coffit debía más).
+ *
+ * SOLO EL CIERRE (19/12/2026, pedido de Lucas): el cierre congela su saldo
+ * (`saldoAl` parte de `saldoFinal`), por eso lo anulado adentro necesita el
+ * ajuste. La conciliación es un sello SIN saldo firmado: el saldo se vuelve a
+ * sumar con las líneas, y lo anulado ya se fue solo de la cuenta. Con el
+ * ajuste encima se descontaba dos veces (una factura de $100 anulada restaba $200).
  */
 export async function ajustePorAnulacion(tx: any, o: {
   fechaCuenta: Date; efecto: number; documento: string; usuarioId?: number | null;
 }) {
   if (Math.abs(o.efecto) < 0.005) return;
-  const c = await corteCuenta(tx);
+  const c = await ultimoCierre(tx);
   if (!c || o.fechaCuenta.getTime() > finDia(c.hasta).getTime()) return;
   await tx.insert(coffitMovimientos).values({
     fecha: new Date(), tipo: 'ajuste', aFavor: o.efecto > 0 ? 'coffit' : 'sya', importe: r2(Math.abs(o.efecto)),
-    descripcion: `Anulación de ${o.documento}, que ya estaba en ${c.por === 'cierre' ? 'un mes cerrado' : 'lo conciliado'}`,
+    descripcion: `Anulación de ${o.documento}, que ya estaba en un mes cerrado`,
     usuarioId: o.usuarioId ?? null,
   });
+}
+
+/**
+ * Lo que el flete le cobró a Coffit DENTRO DE UN MES CERRADO (para compensar con un
+ * ajuste lo que cambie ahí). Solo el cierre congela el saldo (`saldoAl` parte de su
+ * `saldoFinal`): lo de un período solamente conciliado se suma de nuevo cada vez, así que
+ * si la línea se va o cambia, el saldo ya cambia solo y un ajuste lo contaría dos veces.
+ *   · `gastoId`: los renglones de flete de ese gasto.
+ *   · `proveedorId` + `fechas`: los fletes de las entregas de ese proveedor esos días (lo
+ *     que cambia al cargar, facturar o anular un papel de la entrega).
+ */
+export async function fleteCoffitCerrado(
+  db: any, de: { gastoId: number } | { proveedorId: number; fechas: Date[] },
+): Promise<{ importe: number; fecha: Date | null }> {
+  const cierre = await ultimoCierre(db);
+  if (!cierre) return { importe: 0, fecha: null };
+  const filtro = 'gastoId' in de ? sql`i.gasto_id = ${de.gastoId}` : de.fechas.length ? sql`i.flete_comprobante_id in (
+    select p.id from comprobantes p where p.proveedor_id = ${de.proveedorId}
+       and p.fecha::date in (${sql.join(de.fechas.map((f) => sql`(${f.toISOString()}::timestamptz)::date`), sql`, `)}))` : null;
+  if (!filtro) return { importe: 0, fecha: null };
+  const r = filasDe(await db.execute(sql`select coalesce(sum(f.importe), 0) as importe, min(f.fecha) as fecha
+    from (${lineasFlete()}) f join gasto_items i on i.id = f.ref
+    where ${filtro} and f.fecha <= ${finDia(cierre.hasta)}`));
+  return { importe: r2(Number(r[0]?.importe) || 0), fecha: r[0]?.fecha ? new Date(r[0].fecha) : null };
+}
+
+/**
+ * CARGAR, FACTURAR O ANULAR UN PAPEL CAMBIA EL REPARTO DEL FLETE DE SU ENTREGA (18/12/2026):
+ * la entrega vale más o menos y la parte de Coffit de un flete ya cerrado cambia. Con lo que
+ * había antes (`fleteCoffitCerrado`), deja en el mes abierto el ajuste por lo que se movió.
+ */
+export async function compensarFleteCerrado(
+  tx: any, antes: { importe: number; fecha: Date | null }, entrega: { proveedorId: number; fechas: Date[] },
+  documento: string, usuarioId: number | null | undefined,
+) {
+  /* Lo cerrado solo achica o se va: un papel nuevo de un mes cerrado entra a la cuenta hoy (0120). */
+  if (!antes.fecha) return;
+  const despues = await fleteCoffitCerrado(tx, entrega);
+  const efecto = r2(antes.importe - despues.importe);
+  if (Math.abs(efecto) < 0.005) return;
+  await tx.insert(coffitMovimientos).values({
+    fecha: new Date(), tipo: 'ajuste', aFavor: efecto > 0 ? 'coffit' : 'sya', importe: r2(Math.abs(efecto)),
+    descripcion: `El flete de un mes cerrado cambió por ${documento}: va la diferencia`,
+    usuarioId: usuarioId ?? null,
+  });
+}
+
+/**
+ * EL FLETE QUE YA ENTRÓ EN UN PERÍODO CERRADO (18/12/2026): si algún renglón de flete de
+ * este gasto (o estos renglones) ya cobró su parte a Coffit en una fecha cerrada o
+ * conciliada, cambiarle el monto, desatarlo o anularlo cambiaría ese período. Se frena
+ * con un mensaje que dice cómo corregirlo (un ajuste en la cuenta, o reabrir).
+ */
+export async function exigirFleteCoffitAbierto(db: any, donde: { gastoId?: number; itemIds?: number[] }, que: string) {
+  const c = await corteCuenta(db);
+  if (!c) return;
+  const filtro = donde.gastoId != null
+    ? sql`i.gasto_id = ${donde.gastoId}`
+    : donde.itemIds?.length ? sql`i.id in (${sql.join(donde.itemIds.map((x) => sql`${x}`), sql`, `)})` : null;
+  if (!filtro) return;
+  const r = filasDe(await db.execute(sql`select min(f.fecha) as fecha from (${lineasFlete()}) f join gasto_items i on i.id = f.ref where ${filtro}`));
+  const f = r[0]?.fecha ? new Date(r[0].fecha) : null;
+  if (!f || f.getTime() > finDia(c.hasta).getTime()) return;
+  const [a, m, d] = c.hasta.split('-');
+  throw new BadRequestException(`No se puede ${que}: ya le cobró su parte a Coffit en la cuenta, que está `
+    + `${c.por === 'cierre' ? 'cerrada' : 'conciliada'} hasta el ${d}/${m}/${a}. `
+    + 'Si hay que corregirlo, cargá un ajuste en la cuenta corriente de Coffit'
+    + (c.por === 'cierre' ? ', o reabrí el último cierre.' : ', o quitá la conciliación.'));
 }
 
 /**

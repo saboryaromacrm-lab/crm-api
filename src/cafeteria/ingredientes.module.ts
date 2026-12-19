@@ -34,6 +34,7 @@ import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { coffitIngredientes, coffitcostEnvios, productos } from '../db/schema';
 import { leerRespuesta, type Rechazo } from './coffitcost-respuesta';
+import { fletesDeEntregas } from '../gastos/fletes';
 
 /* 'u' (15/12/2026, pedido de Lucas: «un maple de huevo trae 30 unidades»): el envase trae UNIDADES. */
 const UNIDADES_CONTENIDO = ['g', 'kg', 'ml', 'l', 'u'] as const;
@@ -78,6 +79,12 @@ function paraCoffitcost(costo: number, unidad: string): { costo: number; unidad:
 export type CostoComprobante = {
   costoBase: number;           // $ por unidad base: por unidad (entero) o por kg (granel)
   conIva: boolean;
+  /**
+   * EL FLETE (18/12/2026): `costoBase` ya lo incluye. `costoSinFlete` es el del papel y
+   * `fletePct` el % de flete de esa entrega (null = sin flete cargado).
+   */
+  costoSinFlete?: number;
+  fletePct?: number | null;
   /** Lo que pesó de verdad cada unidad en ese papel, si vino al peso (0250): la horma de «3,5 kg» que pesó 3,74. */
   kgPorUnidad: number | null;
   /** Cómo vino ese renglón: cuántas unidades y de a cuántas por bulto (el maple de 30 → 180 u en bultos de 30). */
@@ -140,6 +147,15 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
       };
     }
     if (elegido) { elegido.aConfirmar = aConfirmar; out.set(id, elegido); }
+  }
+  /* El flete de la entrega de cada papel elegido se suma al costo (el % del flete). */
+  const fletes = await fletesDeEntregas(db, [...new Set([...out.values()].map((c) => c.comprobante.id))]);
+  for (const c of out.values()) {
+    const e = fletes.get(c.comprobante.id);
+    c.costoSinFlete = c.costoBase;
+    c.fletePct = e?.pct ?? null;
+    /* Con la proporción exacta (no el % redondeado a 2 decimales): el mismo número que la cuenta y que Compras. */
+    if (e && e.flete > 0 && e.finalEntrega > 0) c.costoBase = r4(c.costoBase * (1 + e.flete / e.finalEntrega));
   }
   return out;
 }
@@ -246,6 +262,10 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
         actualizadoEn: f.actualizadoEn ? new Date(f.actualizadoEn).toISOString() : null,
         costoBase: c?.costoBase ?? null,
         costoConvertido: c ? convertir(c.costoBase, f.tipo, ing, c.kgPorUnidad) : null,
+        /* El flete (18/12/2026): el costo del papel sin flete, convertido, y el % que se le sumó. */
+        costoSinFlete: c?.costoSinFlete ?? null,
+        convertidoSinFlete: c?.costoSinFlete != null ? convertir(c.costoSinFlete, f.tipo, ing, c.kgPorUnidad) : null,
+        fletePct: c?.fletePct ?? null,
         kgPorUnidad: c?.kgPorUnidad ?? null,
         conIva: c?.conIva ?? null,
         comprobante: c?.comprobante ?? null,

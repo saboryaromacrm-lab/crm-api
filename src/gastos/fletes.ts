@@ -260,3 +260,98 @@ export async function fletesDelComprobante(db: Ejecutor, comprobanteId: number) 
     })),
   };
 }
+
+/* --------------------------- el flete de Coffit --------------------------- */
+
+/**
+ * EL FLETE DE LO DE COFFIT (18/12/2026, Lucas: «el flete que se pagó es parte del costo
+ * de la mercadería a Coffit… detallalo en porcentaje al producto y cuánto queda mi costo
+ * real, y de ahí llevarlo a Coffit»).
+ *   · El % de flete es el de la ENTREGA (los papeles del proveedor de ese día): flete con
+ *     IVA ÷ la entrega con IVA (el mismo que muestra Gastos › Fletes).
+ *   · Cada producto carga ese % sobre lo que vale con IVA: su costo real = costo × (1 + %).
+ *     A Coffit le toca la suma de lo de sus renglones (flete × lo suyo con IVA ÷ la entrega
+ *     con IVA): el mismo número en su cuenta, en Compras y en Ingredientes.
+ *   · A la cuenta de Coffit entra solo lo de papeles desde el 17/11/2026: lo de antes quedó
+ *     dentro del ajuste a cero del 16/11 («sin cobrar los viejos»).
+ */
+export const FLETE_COFFIT_DESDE = '2026-11-17';
+/** Lo de Coffit de un papel `c`, con IVA y sin percepciones: sus renglones × (1 + IVA). */
+export const COFFIT_CON_IVA = sql.raw(`(select sum(ci.subtotal * (1 + coalesce(ci.iva, 0) / 100.0)) from comprobante_items ci
+  where ci.comprobante_id = c.id and ci.para_cafeteria)`);
+
+/** La parte de un flete que le toca a algo que vale `valor` (con IVA) en una entrega que vale `entrega`. */
+export function parteDelFlete(flete: number, valor: number, entrega: number): number {
+  if (!(flete > 0) || !(valor > 0) || !(entrega > 0)) return 0;
+  return money(flete * Math.min(1, valor / entrega));
+}
+
+/** % de flete de la entrega (con IVA sobre con IVA), o null sin flete. */
+export function pctFlete(flete: number, finalEntrega: number): number | null {
+  if (!(flete > 0) || !(finalEntrega > 0)) return null;
+  return Math.round((flete / finalEntrega) * 10000) / 100;
+}
+
+export type FleteDeEntrega = {
+  /** Lo que costó el flete de la entrega, con IVA (puede traer varios renglones o transportes). */
+  flete: number;
+  finalEntrega: number;
+  pct: number | null;
+  transportes: { itemId: number; gastoId: number; transporte: string; letra: string | null; numero: string; fecha: string; monto: number }[];
+};
+
+/** El flete de la entrega de cada uno de estos comprobantes (los que no tienen flete no vienen). */
+export async function fletesDeEntregas(db: Ejecutor, ids: number[]): Promise<Map<number, FleteDeEntrega>> {
+  const out = new Map<number, FleteDeEntrega>();
+  if (!ids.length) return out;
+  const lista = sql.join(ids.map((id) => sql`${id}`), sql`, `);
+  const r = filas(await db.execute(sql`
+    select c.id as cid, ${FINAL_DE_LA_ENTREGA} as final_entrega,
+           i.id as item_id, ${FINAL_DEL_RENGLON} as monto, g.id as gasto_id, g.fecha, g.letra, g.numero,
+           coalesce(t.nombre, g.proveedor_texto) as transporte
+      from comprobantes c
+      join comprobantes p on p.proveedor_id = c.proveedor_id and p.fecha::date = c.fecha::date and p.estado = 'confirmado'
+       and p.tipo in ('factura', 'remito', 'liquidacion')
+      join gasto_items i on i.flete_comprobante_id = p.id and i.flete_origen = 'proveedor'
+      join gastos g on g.id = i.gasto_id and g.estado <> 'anulado'
+      left join proveedores t on t.id = g.proveedor_id
+     where c.id in (${lista})
+     order by c.id, g.fecha, i.id`));
+  for (const x of r) {
+    const cid = Number(x.cid);
+    const e = out.get(cid) ?? { flete: 0, finalEntrega: money(Number(x.final_entrega) || 0), pct: null, transportes: [] };
+    const monto = money(Number(x.monto) || 0);
+    e.flete = money(e.flete + monto);
+    e.transportes.push({
+      itemId: Number(x.item_id), gastoId: Number(x.gasto_id), transporte: String(x.transporte ?? ''),
+      letra: x.letra ?? null, numero: String(x.numero ?? ''), fecha: new Date(x.fecha).toISOString(), monto,
+    });
+    out.set(cid, e);
+  }
+  for (const e of out.values()) e.pct = pctFlete(e.flete, e.finalEntrega);
+  return out;
+}
+
+/**
+ * Para avisar «sin flete»: de cada proveedor, cuántos fletes tuvo en los últimos 6 meses
+ * (¿suele venir con flete?) y los que están esperando su factura.
+ */
+export async function fletesPorProveedor(db: Ejecutor, proveedorIds: number[]) {
+  const out = new Map<number, { habituales: number; esperando: { transporte: string; fecha: string; monto: number; referencia: string }[] }>();
+  if (!proveedorIds.length) return out;
+  const lista = sql.join(proveedorIds.map((id) => sql`${id}`), sql`, `);
+  const r = filas(await db.execute(sql`
+    select i.flete_proveedor_id as pid, i.flete_comprobante_id is null as esperando, g.fecha, i.flete_referencia as referencia,
+           ${FINAL_DEL_RENGLON} as monto, coalesce(t.nombre, g.proveedor_texto) as transporte
+      from gasto_items i join gastos g on g.id = i.gasto_id left join proveedores t on t.id = g.proveedor_id
+     where i.flete_origen = 'proveedor' and i.flete_proveedor_id in (${lista}) and g.estado <> 'anulado'
+       and g.fecha >= now() - interval '6 months'`));
+  for (const x of r) {
+    const pid = Number(x.pid);
+    const e = out.get(pid) ?? { habituales: 0, esperando: [] };
+    e.habituales += 1;
+    if (x.esperando) e.esperando.push({ transporte: String(x.transporte ?? ''), fecha: new Date(x.fecha).toISOString(), monto: money(Number(x.monto) || 0), referencia: String(x.referencia ?? '') });
+    out.set(pid, e);
+  }
+  return out;
+}
