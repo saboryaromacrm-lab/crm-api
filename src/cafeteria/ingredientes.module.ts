@@ -85,6 +85,14 @@ export type CostoComprobante = {
    */
   costoSinFlete?: number;
   fletePct?: number | null;
+  /**
+   * LAS PERCEPCIONES (19/12/2026, pedido de Lucas: «que CoffitCost incluya las
+   * percepciones»): Coffit las paga en su cuenta (precio final), así que son costo
+   * suyo. `costoBase` las incluye; `costoConIva` es el renglón con IVA solo (sobre
+   * eso se mide el flete, igual que en Compras), `percPct` el % del papel.
+   */
+  costoConIva?: number;
+  percPct?: number | null;
   /** Lo que pesó de verdad cada unidad en ese papel, si vino al peso (0250): la horma de «3,5 kg» que pesó 3,74. */
   kgPorUnidad: number | null;
   /** Cómo vino ese renglón: cuántas unidades y de a cuántas por bulto (el maple de 30 → 180 u en bultos de 30). */
@@ -106,6 +114,7 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
     select * from (
       select ci.producto_id as "productoId", ci.subtotal, ci.cantidad, ci.iva, coalesce(pr.tam_kg, 1) as tam, ci.kg_papel as "kgPapel", ci.por_bulto as "porBulto",
         c.id as "comprobanteId", c.tipo::text as tipo, c.letra::text as letra,
+        c.subtotal_neto as "subtotalNeto", c.percepciones_total as "percepciones",
         c.punto_venta || '-' || lpad(coalesce(c.numero, 0)::text, 8, '0') as numero, c.fecha,
         coalesce(pv.nombre, '') as proveedor,
         row_number() over (partition by ci.producto_id order by c.fecha desc, c.id desc, ci.id desc) as rn
@@ -130,7 +139,11 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
     for (const f of filas) {
       const remito = f.tipo === 'remito';
       const neto = Number(f.subtotal) / (Number(f.cantidad) * (Number(f.tam) || 1));
-      const precio = remito ? neto : neto * (1 + (Number(f.iva) || 0) / 100);
+      const conIva = remito ? neto : neto * (1 + (Number(f.iva) || 0) / 100);
+      /* Su parte de las percepciones del papel, en proporción a su neto (como «A su cuenta» en Compras). */
+      const percPct = !remito && Number(f.subtotalNeto) > 0 && Number(f.percepciones) > 0
+        ? Number(f.percepciones) / Number(f.subtotalNeto) : 0;
+      const precio = conIva + neto * percPct;
       const doc = { tipo: f.tipo, letra: f.letra, numero: f.numero, fecha: new Date(f.fecha).toISOString() };
       /* Un remito SIN precio (subtotal 0) no es «a confirmar»: es un remito sin valorizar. */
       if (!(Number(f.subtotal) > 0)) continue;
@@ -139,7 +152,7 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
       previo = precio;
       aConfirmar = []; // los «a confirmar» que importan son los MÁS NUEVOS que el elegido
       elegido = {
-        costoBase: r4(precio), conIva: !remito,
+        costoBase: r4(precio), conIva: !remito, costoConIva: conIva, percPct: percPct ? Math.round(percPct * 10000) / 100 : null,
         kgPorUnidad: Number(f.kgPapel) > 0 ? Number(f.kgPapel) / Number(f.cantidad) : null,
         cantidad: Number(f.cantidad), porBulto: Number(f.porBulto) > 1 ? Number(f.porBulto) : null,
         comprobante: { id: Number(f.comprobanteId), ...doc, proveedor: f.proveedor },
@@ -154,8 +167,9 @@ export async function costosIngredientes(db: any, ids: number[]): Promise<Map<nu
     const e = fletes.get(c.comprobante.id);
     c.costoSinFlete = c.costoBase;
     c.fletePct = e?.pct ?? null;
-    /* Con la proporción exacta (no el % redondeado a 2 decimales): el mismo número que la cuenta y que Compras. */
-    if (e && e.flete > 0 && e.finalEntrega > 0) c.costoBase = r4(c.costoBase * (1 + e.flete / e.finalEntrega));
+    /* Con la proporción exacta (no el % redondeado a 2 decimales): el mismo número que la cuenta y que Compras.
+     * El flete se mide sobre lo que vale con IVA (sin percepciones), como el reparto de la entrega. */
+    if (e && e.flete > 0 && e.finalEntrega > 0) c.costoBase = r4(c.costoBase + (c.costoConIva ?? c.costoBase) * (e.flete / e.finalEntrega));
   }
   return out;
 }
@@ -266,6 +280,7 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
         costoSinFlete: c?.costoSinFlete ?? null,
         convertidoSinFlete: c?.costoSinFlete != null ? convertir(c.costoSinFlete, f.tipo, ing, c.kgPorUnidad) : null,
         fletePct: c?.fletePct ?? null,
+        percPct: c?.percPct ?? null,
         kgPorUnidad: c?.kgPorUnidad ?? null,
         conIva: c?.conIva ?? null,
         comprobante: c?.comprobante ?? null,
