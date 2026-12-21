@@ -5436,11 +5436,23 @@ export class VentasService {
    */
   async cambiosPendientes(sucursalId: number) {
     const filas = await cambiosConSaldo(this.db, { sucursalId });
-    return Promise.all(filas.map(async (c) => ({
-      id: c.id, etiqueta: etiquetaVenta(c), fecha: c.fecha, total: c.total, saldo: c.saldo,
-      efectivoDisponible: Math.max(0, (await this.efectivoDevolvible(c.refVentaId)).disponible),
-      mismoMedio: c.otroMedio,
-    })));
+    return Promise.all(filas.map(async (c) => {
+      /* De quién es y si la venta original fue una transferencia a la cuenta de un
+       * proveedor (21/12/2026, caso RECALDE / PECANES): el cajero no le cobra otra
+       * transferencia al mismo cliente, porque el proveedor quedaría con dos pagos. */
+      const [orig] = await this.db.select({ clienteId: ventas.clienteId, clienteNombre: clientes.nombre })
+        .from(ventas).leftJoin(clientes, eq(clientes.id, ventas.clienteId)).where(eq(ventas.id, c.refVentaId)).limit(1);
+      const terc = await this.db.select({ referencia: ventaPagos.referencia }).from(ventaPagos)
+        .where(and(eq(ventaPagos.ventaId, c.refVentaId), eq(ventaPagos.medio, 'transferencia_proveedor')));
+      const nombresProv = [...new Set(terc.map((t) => String(t.referencia ?? '').split(' · ')[0].trim()).filter(Boolean))];
+      return {
+        id: c.id, etiqueta: etiquetaVenta(c), fecha: c.fecha, total: c.total, saldo: c.saldo,
+        efectivoDisponible: Math.max(0, (await this.efectivoDevolvible(c.refVentaId)).disponible),
+        mismoMedio: c.otroMedio,
+        clienteId: orig?.clienteId ?? null, clienteNombre: orig?.clienteNombre ?? '',
+        transferidoA: terc.length ? (nombresProv.join(', ') || 'un proveedor') : null,
+      };
+    }));
   }
 
   /**

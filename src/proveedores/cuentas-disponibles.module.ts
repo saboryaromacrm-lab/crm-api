@@ -140,6 +140,16 @@ class CorregirTransferenciaDto {
   @IsBoolean() confirmado!: boolean;
 }
 
+/** Anular la transferencia de una venta que ya tiene nota de crédito por el total (21/12/2026). */
+class AnularConNotaDto {
+  @IsString() @MaxLength(300) motivo!: string;
+  @IsBoolean() confirmado!: boolean;
+}
+
+/** La nota de crédito cubre la venta entera (con un centavo de tolerancia). */
+export const notaCubreVenta = (totalVenta: number, totalNotas: number) =>
+  Number(totalVenta) > 0 && Number(totalNotas) >= Number(totalVenta) - 0.01;
+
 class ImputacionDirectaDto {
   @IsOptional() @IsInt() comprobanteId?: number;
   @IsOptional() @IsInt() gastoId?: number;
@@ -918,6 +928,56 @@ export class CuentasDisponiblesService {
   }
 
   /**
+   * ANULAR LA TRANSFERENCIA DE UNA VENTA CON NOTA DE CRÉDITO (21/12/2026, caso
+   * RECALDE VICTOR / PECANES): la venta se cobró con una transferencia a la
+   * cuenta del proveedor, se le hizo nota de crédito por el total y se volvió a
+   * vender cobrando OTRA transferencia, cuando el cliente transfirió una sola
+   * vez. La nota no toca el pago al proveedor (la plata está en su cuenta y la
+   * nota no sabe si vuelve), y la venta ya no se puede anular: este es el único
+   * camino. Solo con la nota por el total, fuera de lo conciliado y sin
+   * aplicar a una factura (eso lo frena `anularEspejos`).
+   */
+  async anularPagoConNota(pagoId: number, dto: AnularConNotaDto, usuarioId: number | null) {
+    const motivo = motivoDe(dto);
+    const r = await this.db.transaction(async (tx) => {
+      const [f] = await tx.select({
+        id: cuentaDisponiblePagos.id, cuentaId: cuentaDisponiblePagos.cuentaId, fecha: cuentaDisponiblePagos.fecha,
+        importe: cuentaDisponiblePagos.importe, propio: cuentaDisponiblePagos.propio,
+        anuladoEn: cuentaDisponiblePagos.anuladoEn, ventaPagoId: cuentaDisponiblePagos.ventaPagoId,
+      }).from(cuentaDisponiblePagos).where(eq(cuentaDisponiblePagos.id, pagoId)).limit(1).for('update');
+      if (!f) throw new NotFoundException('Ese pago no existe.');
+      if (f.anuladoEn) throw new BadRequestException('Ese pago ya está anulado.');
+      if (f.propio || !f.ventaPagoId) throw new BadRequestException('Este botón es para la transferencia de una venta. Un pago propio se anula con «Anular».');
+      const [vp] = await tx.select({ ventaId: ventaPagos.ventaId }).from(ventaPagos).where(eq(ventaPagos.id, f.ventaPagoId)).limit(1);
+      const [v] = await tx.select({ id: ventas.id, total: ventas.total, puntoVenta: ventas.puntoVenta, numero: ventas.numero })
+        .from(ventas).where(eq(ventas.id, vp.ventaId)).limit(1).for('update');
+      const [{ notas }] = await tx.select({
+        notas: sql<number>`coalesce(sum(${ventas.total}), 0)`,
+      }).from(ventas).where(and(eq(ventas.refVentaId, v.id), sql`${ventas.estado} <> 'anulada'`, sql`${ventas.tipo}::text like 'nota_credito%'`));
+      const documento = `Venta ${numeroDoc(v.puntoVenta, v.numero ?? 0)}`;
+      if (!notaCubreVenta(Number(v.total), Number(notas))) {
+        throw new BadRequestException(
+          `La ${documento} no tiene nota de crédito por el total (acredita ${pesos(money(Number(notas)))} de ${pesos(money(Number(v.total)))}). `
+          + 'Si la venta no va, anulala; si fue un error de medio, corregí la transferencia.',
+        );
+      }
+      const [c] = await tx.select({ proveedorId: cuentasDisponibles.proveedorId, titular: cuentasDisponibles.titular })
+        .from(cuentasDisponibles).where(eq(cuentasDisponibles.id, f.cuentaId)).limit(1);
+      const [prov] = await tx.select({ nombre: proveedores.nombre }).from(proveedores).where(eq(proveedores.id, c.proveedorId)).limit(1);
+      await exigirFueraDeConciliado(tx, c.proveedorId, f.fecha, 'anular un pago');
+      await this.anularPagos(tx, eq(cuentaDisponiblePagos.id, pagoId), motivo, 'Anulado: la venta tiene nota de crédito');
+      await this.audit.registrar([{
+        entidad: 'venta', entidadId: v.id, ambito: 'Ventas', campo: 'Transferencia a proveedor anulada', usuarioId,
+        detalle: `${documento} · ${motivo}`,
+        antes: `Transferencia a ${prov?.nombre ?? 'proveedor'} (${c.titular}) ${pesos(money(f.importe))} · pago #${f.id}`,
+        despues: 'Anulada: la venta tiene nota de crédito por el total',
+      }], tx);
+      return { proveedor: prov?.nombre ?? '', importe: money(f.importe), documento };
+    });
+    return { ok: true, ...r };
+  }
+
+  /**
    * Los renglones "transferencia a proveedor" de una VENTA recién cobrada.
    * Además de registrar cada uno, le escribe al renglón la referencia
    * (proveedor · titular · alias) para que el detalle del ticket lo diga sin
@@ -1050,6 +1110,11 @@ export class CuentasDisponiblesService {
       ventaPuntoVenta: ventas.puntoVenta,
       ventaNumero: ventas.numero,
       ventaCliente: cliVenta.nombre,
+      ventaTotal: ventas.total,
+      /* Lo que acreditan sus notas de crédito vivas: con el total cubierto, la
+         transferencia se puede anular a mano (21/12/2026, caso RECALDE / PECANES). */
+      ventaNotas: sql<number>`(select coalesce(sum(n.total), 0) from ventas n
+        where n.ref_venta_id = ${ventas.id} and n.estado <> 'anulada' and n.tipo::text like 'nota_credito%')`,
       cobranzaId: cobranzas.id,
       cobranzaPuntoVenta: cobranzas.puntoVenta,
       cobranzaNumero: cobranzas.numero,
@@ -1074,6 +1139,7 @@ export class CuentasDisponiblesService {
       titular: f.titular, cbuAlias: f.cbuAlias, usuarioNombre: f.usuarioNombre,
       propio: f.propio,
       tercero: f.tercero,
+      anulableConNota: !f.propio && !f.anuladoEn && !!f.ventaId && notaCubreVenta(Number(f.ventaTotal), Number(f.ventaNotas)),
       clienteNombre: f.propio ? (f.tercero ? `Tercero: ${f.tercero}` : 'Pago propio') : (f.ventaCliente ?? f.cobranzaCliente ?? ''),
       documento: f.propio
         ? { clase: 'propio', id: f.id, tipo: 'propio', etiqueta: f.tercero ? 'Transferencia de un tercero' : 'Transferencia propia' }
@@ -1198,6 +1264,12 @@ export class CuentasDisponiblesController {
   @Post('pagos/:pagoId/anular') @Permiso('proveedores.cuentas')
   anularPagoPropio(@Param('pagoId', ParseIntPipe) pagoId: number, @Body() dto: AnularPagoPropioDto) {
     return this.svc.anularPagoPropio(pagoId, dto.motivo);
+  }
+
+  /** La transferencia de una venta con nota de crédito por el total (21/12/2026): solo el superadmin. */
+  @Post('pagos/:pagoId/anular-con-nota') @Permiso(PERMISO_CORREGIR_TRANSFERENCIA)
+  anularPagoConNota(@Param('pagoId', ParseIntPipe) pagoId: number, @Body() dto: AnularConNotaDto, @Auth() sesion: Sesion) {
+    return this.svc.anularPagoConNota(pagoId, dto, sesion?.usuarioId ?? null);
   }
 
   /** Una «Transferencia» ya cobrada que fue directo a un proveedor, sin cuenta disponible (0246): solo el superadmin. */
