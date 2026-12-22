@@ -4186,6 +4186,8 @@ export const pedidosProveedor = pgTable('pedidos_proveedor', {
   fechaPedido: timestamp('fecha_pedido', { withTimezone: true }),
   fechaRecepcion: timestamp('fecha_recepcion', { withTimezone: true }),
   pedidoEnviado: boolean('pedido_enviado').notNull().default(false),
+  /** Cuándo se marcó «pedido enviado» (0267): la tarjeta verde dice «enviado hace N días». */
+  pedidoEnviadoEn: timestamp('pedido_enviado_en', { withTimezone: true }),
   /** Fecha y no booleano: la tarjeta dice "lo viste hace N días". */
   revisadoAt: timestamp('revisado_at', { withTimezone: true }),
   usuarioId: integer('usuario_id').references(() => usuarios.id, { onDelete: 'set null' }),

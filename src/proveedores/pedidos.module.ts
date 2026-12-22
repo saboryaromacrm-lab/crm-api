@@ -111,6 +111,7 @@ export class PedidosProveedorService {
       fechaPedido: pedidosProveedor.fechaPedido,
       fechaRecepcion: pedidosProveedor.fechaRecepcion,
       pedidoEnviado: pedidosProveedor.pedidoEnviado,
+      pedidoEnviadoEn: pedidosProveedor.pedidoEnviadoEn,
       revisadoAt: pedidosProveedor.revisadoAt,
     };
   }
@@ -322,8 +323,8 @@ export class PedidosProveedorService {
     if (abierta) {
       await this.db.update(pedidosProveedor).set({
         ...(enSolicitado(abierta.estado)
-          ? { estado: 'solicitado' as const, pedidoEnviado: true }
-          : { estado: 'pedido' as const, fechaPedido: abierta.fechaPedido ?? new Date(), pedidoEnviado: false }),
+          ? { estado: 'solicitado' as const, pedidoEnviado: true, pedidoEnviadoEn: new Date() }
+          : { estado: 'pedido' as const, fechaPedido: abierta.fechaPedido ?? new Date(), pedidoEnviado: false, pedidoEnviadoEn: null }),
         revisadoAt: null,
         notas: abierta.notas === notas ? notas : [abierta.notas.trim(), notas].filter(Boolean).join('\n\n'),
       }).where(eq(pedidosProveedor.id, abierta.id));
@@ -331,7 +332,7 @@ export class PedidosProveedorService {
     }
     const [p] = await this.db.insert(pedidosProveedor).values({
       proveedorId: dto.proveedorId,
-      ...(enSolicitado() ? { estado: 'solicitado' as const, pedidoEnviado: true } : { estado: 'pedido' as const, fechaPedido: new Date() }),
+      ...(enSolicitado() ? { estado: 'solicitado' as const, pedidoEnviado: true, pedidoEnviadoEn: new Date() } : { estado: 'pedido' as const, fechaPedido: new Date() }),
       notas,
       usuarioId,
     }).onConflictDoNothing().returning();
@@ -360,6 +361,7 @@ export class PedidosProveedorService {
       // Los flags son de Solicitado: cualquier movimiento los limpia (regla
       // de la app: si la tarjeta vuelve, vuelve limpia para marcarla de nuevo).
       pedidoEnviado: false,
+      pedidoEnviadoEn: null,
       revisadoAt: null,
     };
     // Las fechas se ganan al avanzar y no se pisan si ya estaban: el pedido
@@ -378,7 +380,7 @@ export class PedidosProveedorService {
     if (p.estado !== 'solicitado') {
       throw new BadRequestException('El tilde "pedido enviado" es de las tarjetas en Solicitado.');
     }
-    await this.db.update(pedidosProveedor).set({ pedidoEnviado: !p.pedidoEnviado })
+    await this.db.update(pedidosProveedor).set({ pedidoEnviado: !p.pedidoEnviado, pedidoEnviadoEn: p.pedidoEnviado ? null : new Date() })
       .where(eq(pedidosProveedor.id, id));
     return this.get(id);
   }

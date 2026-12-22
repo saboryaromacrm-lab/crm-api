@@ -1870,6 +1870,13 @@
       "when": 1798675200000,
       "tag": "0266_flete_a_coffit",
       "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1798761600000,
+      "tag": "0267_pedido_enviado_en",
+      "breakpoints": true
     }
   ]
 }
