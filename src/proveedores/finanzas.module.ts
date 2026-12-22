@@ -1559,6 +1559,20 @@ export class FinanzasProveedorService {
       ) x where pago is not null order by pago, fecha desc`)).rows as any[])) {
       modificados.set(Number(r.pago), { fecha: r.fecha, usuario: r.usuario });
     }
+    /* EL ECHEQ DE CADA PAGO (22/12/2026, pedido del dueño: «que me permita ver
+     * el echeq»): el que se cobró con ese pago. Puede ser más de uno (dos
+     * echeqs cobrados el mismo día con un solo pago, caso WAKAS). Va acá y no
+     * por /echeqs: el estado de cuenta no exige el permiso de la cartera. */
+    const echeqsDe = new Map<number, any[]>();
+    const idsPago = pgs.map((p) => p.id);
+    if (idsPago.length) {
+      const filas = await this.db.select(this.selectEcheq())
+        .from(proveedorEcheqs)
+        .leftJoin(proveedores, eq(proveedores.id, proveedorEcheqs.proveedorId))
+        .where(inArray(proveedorEcheqs.pagoId, idsPago))
+        .orderBy(proveedorEcheqs.fechaVenc, proveedorEcheqs.id);
+      for (const e of filas) echeqsDe.set(e.pagoId!, [...(echeqsDe.get(e.pagoId!) ?? []), e]);
+    }
     /* El flete se nombra por lo que es. En el mayor no es un detalle
      * cosmético: leído de arriba abajo tiene que poder explicar por qué a
      * una factura de $100.000 se le terminaron pagando $80.000. */
@@ -1602,6 +1616,7 @@ export class FinanzasProveedorService {
         usuarioNombre: p.usuarioNombre || '',
         sucursalNombre: p.sucursalNombre || '',
         modificado: modificados.get(p.id) ?? null,
+        echeqs: echeqsDe.get(p.id) ?? [],
       });
     }
     /* LAS FACTURAS DEL MES (0158), a la vista y en CERO: son el papel fiscal de
