@@ -22,6 +22,7 @@ test('leerRespuesta: separa actualizados, sin cambios y rechazados con su motivo
   if (!r.ok) return;
   assert.equal(r.recibidos, 5);
   assert.equal(r.sinCambios, 2);
+  assert.deepEqual(r.sinCambiosNombres, ['Almendras', 'Cacao amargo']);
   assert.deepEqual(r.actualizados, [{ nombre: 'Mayonesa natura', unidad: 'g', costoAnterior: 6.0346, costoNuevo: 5.507 }]);
   assert.equal(r.rechazados.length, 2);
   assert.deepEqual(r.rechazados.map((x) => [x.nombre, x.motivo]), [

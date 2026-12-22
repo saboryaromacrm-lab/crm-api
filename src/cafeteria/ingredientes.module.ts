@@ -467,10 +467,30 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
         },
       };
     }).sort((a, b) => a.motivo.localeCompare(b.motivo) || a.nombre.localeCompare(b.nombre, 'es'));
+
+    /*
+     * QUÉ PASÓ CON CADA INGREDIENTE (22/12/2026, pedido del dueño: «me sale
+     * como que se enviaron y se actualizaron, pero no los tengo en Coffit»).
+     * Por el nombre con que se manda: actualizado, igual, rechazado, sin costo
+     * (no se manda) o sin mandar todavía (agregado o renombrado después).
+     */
+    const rechazoDe = new Map(rechazados.map((x) => [normNombre(x.nombre), x]));
+    const actualizadoDe = new Map(r.actualizados.map((a) => [normNombre(a.nombre), a]));
+    const igual = new Set(r.sinCambiosNombres.map(normNombre));
+    const porIngrediente = ingredientes.map((f) => {
+      const n = normNombre(f.nombreCoffit || f.nombre);
+      if (!(f.costoConvertido != null && f.costoConvertido > 0)) return { id: f.id, estado: 'sin_costo' as const };
+      const x = rechazoDe.get(n);
+      if (x) return { id: f.id, estado: 'rechazado' as const, motivo: x.motivo, clave: x.clave, detalle: x.detalle, datos: x.datos, desde: x.desde, vecesSeguidas: x.vecesSeguidas };
+      const a = actualizadoDe.get(n);
+      if (a) return { id: f.id, estado: 'actualizado' as const, costoAnterior: a.costoAnterior, costoNuevo: a.costoNuevo, unidad: a.unidad };
+      if (igual.has(n)) return { id: f.id, estado: 'igual' as const };
+      return { id: f.id, estado: 'sin_mandar' as const };
+    });
     return {
       envio: cab(ultimo), leida: true, motivo: null,
       resumen: { recibidos: r.recibidos, actualizados: r.actualizados.length, sinCambios: r.sinCambios, rechazados: rechazados.length },
-      rechazados, actualizados: r.actualizados,
+      rechazados, actualizados: r.actualizados, porIngrediente,
     };
   }
 

@@ -18,7 +18,7 @@ export type Rechazo = { nombre: string; motivo: MotivoRechazo; clave: string; de
 export type Actualizado = { nombre: string; unidad: string; costoAnterior: number | null; costoNuevo: number | null };
 
 export type RespuestaLeida =
-  | { ok: true; recibidos: number | null; actualizados: Actualizado[]; sinCambios: number; rechazados: Rechazo[] }
+  | { ok: true; recibidos: number | null; actualizados: Actualizado[]; sinCambios: number; sinCambiosNombres: string[]; rechazados: Rechazo[] }
   | { ok: false; motivo: 'vacia' | 'cortada' | 'sin-datos' };
 
 const CONOCIDOS: Record<string, MotivoRechazo> = {
@@ -75,11 +75,14 @@ export function leerRespuesta(texto: string | null | undefined): RespuestaLeida 
       rechazados.push({ nombre, motivo, clave, ...detalleDe(x) });
     }
   }
+  /* Los nombres (22/12/2026): con ellos cada fila de la lista dice «ya estaba igual». */
+  const sinCambiosNombres = (Array.isArray(data.sin_cambios) ? data.sin_cambios : []).map(nombreDe).filter(Boolean);
   return {
     ok: true,
     recibidos: num(data.recibidos),
     actualizados,
     sinCambios: Array.isArray(data.sin_cambios) ? data.sin_cambios.length : 0,
+    sinCambiosNombres,
     rechazados,
   };
 }
