@@ -4293,6 +4293,8 @@ export const proveedorEcheqs = pgTable('proveedor_echeqs', {
   proveedorId: integer('proveedor_id').references(() => proveedores.id, { onDelete: 'restrict' }),
   destinatario: text('destinatario').notNull().default(''),
   pagoId: integer('pago_id').references(() => proveedorPagos.id, { onDelete: 'set null' }),
+  /** Nació de un pago con medio echeq (0268), no de «Cobrar» un echeq de la cartera: al anular el pago se anula. */
+  delPago: boolean('del_pago').notNull().default(false),
   estado: estadoEcheqEnum('estado').notNull().default('emitido'),
   obs: text('obs').notNull().default(''),
   creadoEn: timestamp('creado_en', { withTimezone: true }).notNull().defaultNow(),

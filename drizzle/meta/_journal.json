@@ -1877,6 +1877,13 @@
       "when": 1798761600000,
       "tag": "0267_pedido_enviado_en",
       "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1798848000000,
+      "tag": "0268_echeq_del_pago",
+      "breakpoints": true
     }
   ]
 }

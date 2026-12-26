@@ -948,7 +948,7 @@ export class FinanzasProveedorService {
         concepto: `Cobro de echeq ${e.numero || `#${e.id}`}${e.banco ? ` (${e.banco})` : ''}`,
         usuarioId: auth.usuarioId,
         imputaciones,
-      } as any, auth.sucursalId, esJefe(auth), false, { cuotasTomadas: tomadas });
+      } as any, auth.sucursalId, esJefe(auth), false, { cuotasTomadas: tomadas, cobraEcheq: true });
     } catch (err) {
       await this.db.update(proveedorEcheqs).set({ estado: e.estado }).where(eq(proveedorEcheqs.id, e.id));
       if (tomadas.length) {

@@ -58,6 +58,12 @@ const etiquetaAjuste = (fecha: Date) =>
   `Ajuste del ${new Date(fecha).toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' })}`;
 
 const money = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+
+/** Lo que un pago paga con echeq, una entrada por parte (0268), con la fecha de cada una: el pago entero si es echeq, o las partes echeq de un mixto. */
+const partesEcheq = (
+  p: { medio: string; importe: number; fecha: Date }, formas: Array<{ medio: string; importe: number; fecha?: Date | null }>,
+): Array<{ importe: number; fecha: Date }> => (formas.length ? formas : [p])
+  .filter((f) => f.medio === 'echeq').map((f) => ({ importe: money(f.importe), fecha: f.fecha ?? p.fecha }));
 /** Tolerancia de centavo: los importes son double y no hay que pelearse con eso. */
 const EPS = 0.009;
 
@@ -1001,6 +1007,49 @@ export class PagosProveedorService implements OnApplicationBootstrap {
    * ==================================================================== */
 
   /**
+   * EL ECHEQ DEL PAGO (0268, pedido del dueño: «al crear un echeq desde el mismo
+   * proveedor igual tiene que mostrarse en Proveedores › Echeqs, porque son
+   * echeqs también»). Cada parte con medio echeq —o el pago entero, si es echeq—
+   * queda como un echeq cobrado con este pago, en la misma transacción. Sin el
+   * papel cargado nace sin número ni banco; la ventana del pago lo dice.
+   *
+   * Es para el pago que YA salió. El echeq que se debita más adelante no es un
+   * pago: se hace desde «Pagarle» y espera en la cartera hasta que se cobra.
+   *
+   * Si el pago ya cerró un echeq de la cartera (lo hace el puente al saldar su
+   * factura), el echeq es ese y no se crea otro: por eso corre DESPUÉS de aplicar.
+   * `partes`: una entrada por echeq. Al editar el pago, los existentes se
+   * actualizan en orden, los que sobran se anulan y los que faltan se crean.
+   */
+  private async sincronizarEcheqsDelPago(tx: any, pagoId: number, proveedorId: number, partes: Array<{ importe: number; fecha: Date }>) {
+    const [deCartera] = await tx.select({ id: proveedorEcheqs.id }).from(proveedorEcheqs)
+      .where(and(eq(proveedorEcheqs.pagoId, pagoId), eq(proveedorEcheqs.delPago, false))).limit(1);
+    if (deCartera) return;
+    const existentes: Array<{ id: number }> = await tx.select({ id: proveedorEcheqs.id }).from(proveedorEcheqs)
+      .where(and(eq(proveedorEcheqs.pagoId, pagoId), eq(proveedorEcheqs.delPago, true), eq(proveedorEcheqs.estado, 'cobrado')))
+      .orderBy(proveedorEcheqs.id);
+    for (let i = 0; i < partes.length; i++) {
+      const { importe, fecha } = partes[i];
+      if (existentes[i]) {
+        await tx.update(proveedorEcheqs)
+          .set({ importe, fechaEmision: fecha, fechaVenc: fecha })
+          .where(eq(proveedorEcheqs.id, existentes[i].id));
+      } else {
+        await tx.insert(proveedorEcheqs).values({
+          numero: '', banco: '', importe, fechaEmision: fecha, fechaVenc: fecha,
+          proveedorId, destinatario: '', pagoId, delPago: true, estado: 'cobrado',
+          obs: `Registrado con el pago #${pagoId}: el papel no se cargó (sin número ni banco).`,
+        });
+      }
+    }
+    const sobrantes = existentes.slice(partes.length).map((e) => e.id);
+    if (sobrantes.length) {
+      await tx.update(proveedorEcheqs).set({ estado: 'anulado', obs: `El pago #${pagoId} ya no paga con echeq.` })
+        .where(inArray(proveedorEcheqs.id, sobrantes));
+    }
+  }
+
+  /**
    * `sucursalSesion`: la sucursal con la que se LOGUEÓ quien pide. Es lo que
    * cierra la mitad que faltaba del candado del turno de caja (ver adentro).
    *
@@ -1016,7 +1065,7 @@ export class PagosProveedorService implements OnApplicationBootstrap {
    */
   async crear(
     dto: CrearPagoDto, sucursalSesion: number, cruzaSucursales = false, enAltaComprobante = false,
-    opciones: { cuotasTomadas?: number[]; controlarDuplicado?: boolean } = {},
+    opciones: { cuotasTomadas?: number[]; controlarDuplicado?: boolean; cobraEcheq?: boolean } = {},
   ) {
     const importe = money(dto.importe);
     if (importe <= 0) throw new BadRequestException('El importe del pago tiene que ser mayor a 0.');
@@ -1355,6 +1404,10 @@ export class PagosProveedorService implements OnApplicationBootstrap {
         );
       }
       await this.aplicarCuentaLibre(proveedorId, tx);
+      // El echeq con que se pagó queda en Proveedores › Echeqs (0268). «Cobrar» ya tiene el suyo.
+      if (!opciones.cobraEcheq && proveedorId) {
+        await this.sincronizarEcheqsDelPago(tx, pago.id, proveedorId, partesEcheq(pago, formas));
+      }
       return pago.id;
     });
     return this.get(id);
@@ -2007,7 +2060,7 @@ export class PagosProveedorService implements OnApplicationBootstrap {
     const [r] = (await ex.execute(sql`select
         exists (select 1 from cuenta_disponible_pagos c where c.proveedor_pago_id = ${p.id} and c.anulado_en is null) as "cuentaDisponible",
         exists (select 1 from cashflow_movimientos m where m.pago_id = ${p.id} and m.anulado_en is null) as "desdeCashflow",
-        exists (select 1 from proveedor_echeqs e where e.pago_id = ${p.id}) as "conEcheq",
+        exists (select 1 from proveedor_echeqs e where e.pago_id = ${p.id} and not e.del_pago) as "conEcheq",
         exists (select 1 from proveedor_compromisos k where k.pago_id = ${p.id} and k.origen = 'manual') as "cierraCompromisoManual",
         (select s.estado = 'abierta' from caja_sesiones s where s.id = ${p.cajaSesionId ?? -1}) as "turnoAbierto"`)).rows;
     return {
@@ -2153,6 +2206,10 @@ export class PagosProveedorService implements OnApplicationBootstrap {
         observaciones: dto.observaciones !== undefined ? String(dto.observaciones).trim() : p.observaciones,
       };
       await tx.update(proveedorPagos).set({ ...papel, ...(fechaCambia ? { fecha: fechaNueva } : {}) }).where(eq(proveedorPagos.id, id));
+      // El echeq que el pago registró sigue a su importe y a su fecha (0268).
+      if (p.proveedorId && (plataCambia || fechaCambia)) {
+        await this.sincronizarEcheqsDelPago(tx, id, p.proveedorId, partesEcheq({ medio, importe, fecha: fechaCambia ? fechaNueva : p.fecha }, formas));
+      }
 
       /* La auditoría: una fila por campo que cambió, en esta misma transacción. */
       const nombreCuenta = async (cuentaPropiaId: number | null, aMano: string | null) => {
@@ -2269,9 +2326,13 @@ export class PagosProveedorService implements OnApplicationBootstrap {
       await tx.update(proveedorCompromisos)
         .set({ pagado: false, pagoId: null })
         .where(eq(proveedorCompromisos.pagoId, id));
+      // El echeq que nació de este pago (0268) se anula: no hay papel que volver a cobrar.
+      await tx.update(proveedorEcheqs)
+        .set({ estado: 'anulado', obs: `Se anuló el pago #${id} con el que se registró.` })
+        .where(and(eq(proveedorEcheqs.pagoId, id), eq(proveedorEcheqs.delPago, true), eq(proveedorEcheqs.estado, 'cobrado')));
       await tx.update(proveedorEcheqs)
         .set({ estado: 'emitido', pagoId: null })
-        .where(and(eq(proveedorEcheqs.pagoId, id), eq(proveedorEcheqs.estado, 'cobrado')));
+        .where(and(eq(proveedorEcheqs.pagoId, id), eq(proveedorEcheqs.delPago, false), eq(proveedorEcheqs.estado, 'cobrado')));
       // Lo que este pago dejó libre lo cubre la otra plata sin aplicar (cuenta libre).
       await this.aplicarCuentaLibre(p.proveedorId, tx);
     });
