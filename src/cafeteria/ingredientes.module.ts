@@ -33,7 +33,7 @@ import { desc, eq, sql } from 'drizzle-orm';
 import { Auth, Permiso, type Sesion } from '../auth/auth.decoradores';
 import { DRIZZLE, Database } from '../db/drizzle';
 import { coffitIngredientes, coffitcostEnvios, productos } from '../db/schema';
-import { leerRespuesta, type Rechazo } from './coffitcost-respuesta';
+import { leerIngredientes, leerRespuesta, type Rechazo } from './coffitcost-respuesta';
 import { fletesDeEntregas } from '../gastos/fletes';
 
 /* 'u' (15/12/2026, pedido de Lucas: «un maple de huevo trae 30 unidades»): el envase trae UNIDADES. */
@@ -403,6 +403,28 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * LOS INGREDIENTES QUE HAY EN COFFITCOST (26/12/2026, pedido del dueño: «permitime
+   * arreglar los envíos rechazados»): nombre exacto, unidad y costo de allá, para
+   * elegir el nombre en vez de adivinarlo. Si no contesta se dice por qué: la
+   * pantalla deja escribirlo a mano.
+   */
+  async nombresCoffitcost() {
+    const nada = (motivo: string) => ({ ok: false as const, motivo, ingredientes: [] });
+    if (!coffitcost.configurado) return nada('Falta la clave de CoffitCost en el servidor.');
+    try {
+      const r = await fetch(new URL('/api/public/ingredientes', coffitcost.url), {
+        headers: { 'X-API-Key': coffitcost.clave }, signal: AbortSignal.timeout(15_000),
+      });
+      if (!r.ok) return nada(`CoffitCost contestó con error (${r.status}).`);
+      const ingredientes = leerIngredientes(await r.json());
+      return ingredientes.length ? { ok: true as const, motivo: null, ingredientes } : nada('CoffitCost no devolvió ningún ingrediente.');
+    } catch (e) {
+      this.log.warn(`No se pudo leer la lista de ingredientes de CoffitCost: ${(e as Error).message}`);
+      return nada('CoffitCost no contestó.');
+    }
+  }
+
   /** Para la pantalla: si está configurado, el último envío y si hay costos nuevos sin mandar. */
   async estadoCoffitcost() {
     const [ultimos, actual] = await Promise.all([
@@ -510,6 +532,7 @@ export class IngredientesController {
   @Get() listar() { return this.svc.listar(); }
   @Get('coffitcost') estado() { return this.svc.estadoCoffitcost(); }
   @Get('coffitcost/rechazados') rechazados() { return this.svc.rechazadosCoffitcost(); }
+  @Get('coffitcost/nombres') nombres() { return this.svc.nombresCoffitcost(); }
   @Post('coffitcost/enviar') enviar(@Auth() s: Sesion) { return this.svc.enviar('manual', s?.usuarioId ?? null); }
   @Post() crear(@Body() dto: IngredienteDto, @Auth() s: Sesion) { return this.svc.crear(dto, s?.usuarioId ?? null); }
   @Patch(':id') editar(@Param('id', ParseIntPipe) id: number, @Body() dto: IngredienteDto, @Auth() s: Sesion) { return this.svc.editar(id, dto, s?.usuarioId ?? null); }

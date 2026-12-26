@@ -55,7 +55,9 @@ const TOTALES = [
     sql: `
       UPDATE comprobantes c SET pagado = calc.total
       FROM (
-        SELECT cc.id, round(coalesce(sum(i.importe), 0)::numeric, 2)::double precision AS total
+        -- Más el redondeo de la factura (0270), que cuenta como pagado.
+        SELECT cc.id, round((coalesce(sum(i.importe), 0)
+          - coalesce((SELECT sum(a.importe) FROM proveedor_ajustes a WHERE a.comprobante_id = cc.id), 0))::numeric, 2)::double precision AS total
         FROM comprobantes cc
         LEFT JOIN proveedor_imputaciones i ON i.comprobante_id = cc.id
         LEFT JOIN proveedor_pagos p ON p.id = i.pago_id AND p.estado = 'activo'

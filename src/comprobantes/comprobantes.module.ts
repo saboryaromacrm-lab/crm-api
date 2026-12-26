@@ -39,6 +39,8 @@ import { costosFormato } from '../inventario/pricing';
 import { PreciosModule, PreciosService, aplicarCambioCosto } from '../precios/precios.module';
 import { PagosModule, PagosProveedorService } from '../pagos/pagos.module';
 import { cuentaDeTransferencia } from '../pagos/cuentas-propias';
+import { esRestoChico } from '../pagos/redondeo';
+import { kilosDelPapel } from '../cafeteria/kilos-papel';
 
 const TIPOS = ['orden_compra', 'remito', 'factura', 'liquidacion', 'nota_credito', 'nota_debito'] as const;
 
@@ -1240,14 +1242,16 @@ export class ComprobantesService {
    */
   private async crearCompromisosTx(
     tx: any,
-    c: { id: number; fecha: Date; puntoVenta: string; numero: number | null },
+    c: { id: number; fecha: Date; puntoVenta: string; numero: number | null; total: number },
     prov: { id: number; medioHabitual?: string | null },
     promesas: Promesas,
     nombreDoc: string,
   ) {
-    const n = promesas.cuotas.length;
+    /* Los centavos que no cubre un echeq o un pago redondeado no son una promesa (26/12/2026, ver `pagos/redondeo.ts`). */
+    const cuotas = promesas.cuotas.filter((k) => !esRestoChico(k.importe, c.total));
+    const n = cuotas.length;
     for (let i = 0; i < n; i++) {
-      const k = promesas.cuotas[i];
+      const k = cuotas[i];
       const [comp] = await tx.insert(proveedorCompromisos).values({
         proveedorId: prov.id,
         comprobanteId: c.id,
@@ -1661,7 +1665,7 @@ export class ComprobantesService {
         paraCafeteria: esDelCafe(it as any),
         porBulto: Number(it.porBulto) > 1 ? Number(it.porBulto) : null,
         porDisplay: Number(it.porDisplay) > 1 ? Number(it.porDisplay) : null,
-        kgPapel: Number(it.kgPapel) > 0 ? Number(it.kgPapel) : null,
+        kgPapel: kilosDelPapel(it.kgPapel, it.cantidad),
         noEntra: noEntra[i],
       })));
 

@@ -1891,6 +1891,20 @@
       "when": 1798934400000,
       "tag": "0269_echeqs_de_pagos_viejos",
       "breakpoints": true
+    },
+    {
+      "idx": 270,
+      "version": "7",
+      "when": 1799020800000,
+      "tag": "0270_redondeo_de_facturas",
+      "breakpoints": true
+    },
+    {
+      "idx": 271,
+      "version": "7",
+      "when": 1799107200000,
+      "tag": "0271_kilos_del_papel_en_gramos",
+      "breakpoints": true
     }
   ]
 }

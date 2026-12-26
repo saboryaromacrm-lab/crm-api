@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { leerRespuesta } from './coffitcost-respuesta';
+import { leerIngredientes, leerRespuesta } from './coffitcost-respuesta';
 
 const real = JSON.stringify({
   success: true,
@@ -44,4 +44,13 @@ test('leerRespuesta: cortada (las viejas de 2000 caracteres) o vacía', () => {
   assert.deepEqual(leerRespuesta(real.slice(0, 120)), { ok: false, motivo: 'cortada' });
   assert.deepEqual(leerRespuesta(''), { ok: false, motivo: 'vacia' });
   assert.deepEqual(leerRespuesta('{"success":false}'), { ok: false, motivo: 'sin-datos' });
+});
+
+test('la lista de ingredientes de CoffitCost, suelta o dentro de data', () => {
+  const lista = [{ id: 7, nombre: 'Bondiola ', unidad: 'G', costo: '9.16', categoria: 'Fiambres' }, { id: 8, nombre: '' }];
+  const esperado = [{ id: 7, nombre: 'Bondiola', unidad: 'g', costo: 9.16 }];
+  assert.deepEqual(leerIngredientes(lista), esperado);
+  assert.deepEqual(leerIngredientes({ success: true, data: lista }), esperado);
+  assert.deepEqual(leerIngredientes({ success: false, message: 'x' }), []);
+  assert.deepEqual(leerIngredientes(null), []);
 });

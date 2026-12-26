@@ -51,6 +51,7 @@ import { nombreMes } from './facturas-mes.module';
 import { FormaPagoDto, PagosModule, PagosProveedorService, exigirFechaPago } from '../pagos/pagos.module';
 import { juntarDestinos, origenesPorPapel, type DestinoPago } from '../pagos/destinos';
 import { nombreCuentaSql } from '../pagos/cuentas-propias';
+import { TOPE_REDONDEO } from '../pagos/redondeo';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { exigirFueraDeConciliado } from '../common/conciliacion';
 import { FINAL_DEL_RENGLON, FINAL_DE_LA_ENTREGA } from '../gastos/fletes';
@@ -1072,7 +1073,8 @@ export class FinanzasProveedorService {
       if (firme(k)) continue;
       const queda = money(k.importe - Math.min(k.importe, exceso));
       exceso = money(exceso - (k.importe - queda));
-      if (queda <= EPS) {
+      // Los centavos que el echeq no cubre no siguen como promesa (26/12/2026, ver `pagos/redondeo.ts`).
+      if (queda < TOPE_REDONDEO) {
         await tx.delete(proveedorCompromisos).where(eq(proveedorCompromisos.id, k.id));
         if (k.echeqId) await tx.delete(proveedorEcheqs).where(and(eq(proveedorEcheqs.id, k.echeqId), eq(proveedorEcheqs.estado, 'pendiente')));
         continue;
@@ -1128,7 +1130,9 @@ export class FinanzasProveedorService {
     /* El resto nunca pasa de lo que la factura todavía debe: si se pagó una parte por otro lado,
      * no vuelve a Cuentas corrientes una deuda que ya no existe. */
     const libre = k?.comprobanteId ? await this.exigirTopeCuotas(k.comprobanteId, k.proveedorId, k.id, importe) : Infinity;
-    const resto = k ? Math.max(0, money(Math.min(k.importe, libre) - importe)) : 0;
+    const falta = k ? Math.max(0, money(Math.min(k.importe, libre) - importe)) : 0;
+    // Un echeq redondeado paga la factura: menos de $10 no quedan como deuda (26/12/2026).
+    const resto = falta < TOPE_REDONDEO ? 0 : falta;
     await this.exigirEcheqUnico(numero, banco, id);
 
     await this.db.transaction(async (tx) => {
@@ -1655,7 +1659,9 @@ export class FinanzasProveedorService {
         id: a.id,
         fecha: a.fecha,
         asentado: a.creadoEn,
-        etiqueta: `Ajuste ${esDebe ? 'DEBE' : 'HABER'}`,
+        etiqueta: a.comprobanteId ? 'Redondeo' : `Ajuste ${esDebe ? 'DEBE' : 'HABER'}`,
+        /* El de una factura (0270) lo pone y lo saca el sistema: no se borra a mano. */
+        redondeo: a.comprobanteId != null,
         detalle: a.motivo,
         debe: esDebe ? money(a.importe) : 0,
         haber: esDebe ? 0 : money(-a.importe),
@@ -1679,6 +1685,8 @@ export class FinanzasProveedorService {
       }),
       ...comps.filter((c) => c.tipo === 'nota_credito' && c.refComprobanteId)
         .map((c) => ({ fecha: c.fecha, papel: `comprobante-${c.refComprobanteId}`, origen: etiquetaDoc(c), importe: money(c.total) })),
+      ...ajs.filter((a) => a.comprobanteId)
+        .map((a) => ({ fecha: a.fecha, papel: `comprobante-${a.comprobanteId}`, origen: 'Redondeo', importe: money(-a.importe) })),
     ].sort((a, b) => new Date(a.fecha).getTime() - new Date(b.fecha).getTime());
     const pagadaCon = origenesPorPapel(aplicaciones);
     for (const m of movs) {
@@ -1895,6 +1903,9 @@ export class FinanzasProveedorService {
   async borrarAjuste(id: number, motivo: string, usuarioId: number | null) {
     const [a] = await this.db.select().from(proveedorAjustes).where(eq(proveedorAjustes.id, id)).limit(1);
     if (!a) throw new NotFoundException('Ajuste inexistente.');
+    if (a.comprobanteId) {
+      throw new BadRequestException('Es el redondeo automático de una factura: se saca solo al desaplicar o anular el pago de esa factura.');
+    }
     await this.exigirFechaAjuste(a.proveedorId, new Date(Math.min(new Date(a.fecha).getTime(), Date.now())));
     await this.db.transaction(async (tx) => {
       // Los pagos que lo cubrían quedan libres y, en cuenta libre, van a lo que siga debiendo (0249).

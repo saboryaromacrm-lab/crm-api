@@ -4385,11 +4385,14 @@ export const proveedorAjustes = pgTable('proveedor_ajustes', {
   proveedorId: integer('proveedor_id').notNull().references(() => proveedores.id, { onDelete: 'cascade' }),
   importe: doublePrecision('importe').notNull(),
   motivo: text('motivo').notNull(),
+  /** El redondeo automático de una factura (0270, ver `pagos/redondeo.ts`): uno por factura. NULL = ajuste a mano. */
+  comprobanteId: integer('comprobante_id').references(() => comprobantes.id, { onDelete: 'cascade' }),
   fecha: timestamp('fecha', { withTimezone: true }).notNull().defaultNow(),
   usuarioId: integer('usuario_id').references(() => usuarios.id, { onDelete: 'set null' }),
   creadoEn: timestamp('creado_en', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => ({
   ixProv: index('ix_proveedor_ajustes_prov').on(t.proveedorId),
+  uxRedondeo: uniqueIndex('ux_proveedor_ajustes_redondeo').on(t.comprobanteId).where(sql`${t.comprobanteId} is not null`),
 }));
 
 /* ============================================================================

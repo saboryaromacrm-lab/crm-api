@@ -86,3 +86,13 @@ export function leerRespuesta(texto: string | null | undefined): RespuestaLeida 
     rechazados,
   };
 }
+
+export type IngredienteCoffitcost = { id: number | null; nombre: string; unidad: string; costo: number | null };
+
+/** La lista de `GET /api/public/ingredientes` (suelta o dentro de `data`); el costo de allá viene como texto. */
+export function leerIngredientes(json: unknown): IngredienteCoffitcost[] {
+  const data = Array.isArray(json) ? json : (json as { data?: unknown } | null)?.data;
+  return (Array.isArray(data) ? data : [])
+    .map((x) => ({ id: num(x?.id), nombre: nombreDe(x), unidad: String(x?.unidad ?? '').toLowerCase(), costo: num(x?.costo) }))
+    .filter((x) => x.nombre);
+}

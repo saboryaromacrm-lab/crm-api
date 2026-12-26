@@ -7,6 +7,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { proveedorCompromisos, proveedorEcheqs } from '../db/schema';
+import { esRestoChico } from '../pagos/redondeo';
 
 type EstadoEcheq = 'pendiente' | 'emitido' | 'entregado' | 'cobrado' | 'anulado';
 
@@ -149,7 +150,8 @@ export async function ajustarPendientesTx(tx: any, comprobanteId: number) {
     porEcheq.set(k.echeqId, e);
   }
   for (const [echeqId, e] of porEcheq) {
-    if (e.falta <= EPS) {
+    // Menos de $10 tampoco es un echeq que alguien vaya a hacer (26/12/2026, ver `pagos/redondeo.ts`).
+    if (e.falta <= EPS || esRestoChico(e.falta, e.importe)) {
       await tx.update(proveedorEcheqs).set({ estado: 'anulado', obs: 'No se hizo: la factura se pagó por otro medio.' })
         .where(and(eq(proveedorEcheqs.id, echeqId), eq(proveedorEcheqs.estado, 'pendiente')));
       await deudaACuentaCorriente(tx, echeqId);

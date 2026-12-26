@@ -47,6 +47,7 @@ import { CuentasPropiasController, CuentasPropiasService, cuentaDeTransferencia,
 import { ajustePorAnulacion, exigirCuentaAbierta, segunCorte, sinIvaHasta } from '../cafeteria/cuenta';
 import { bloqueosEdicion, diaAuditoria, pesosAuditoria, textoForma, type InfoEdicion } from './editar-pago';
 import type { DestinoPago } from './destinos';
+import { TOPE_REDONDEO, restoRedondeo } from './redondeo';
 import {
   auditoria, cajaMovimientos, cajaSesiones, cobranzaPagos, cobranzas, comprobantes, cuentaDisponiblePagos, cuentasPropias, gastos, pagoFormas,
   proveedorAjustes, proveedorCompromisos, proveedorEcheqs, proveedorImputaciones, proveedorPagos, proveedores,
@@ -426,8 +427,50 @@ export class PagosProveedorService implements OnApplicationBootstrap {
       .from(proveedorImputaciones)
       .innerJoin(proveedorPagos, eq(proveedorPagos.id, proveedorImputaciones.pagoId))
       .where(and(eq(proveedorImputaciones.comprobanteId, comprobanteId), eq(proveedorPagos.estado, 'activo')));
-    await tx.update(comprobantes).set({ pagado: money(Number(r?.total) || 0) })
+    const conPagos = money(Number(r?.total) || 0);
+    const redondeo = await this.redondear(tx, comprobanteId, conPagos);
+    await tx.update(comprobantes).set({ pagado: money(conPagos + redondeo) })
       .where(eq(comprobantes.id, comprobanteId));
+  }
+
+  /**
+   * EL REDONDEO DE LA FACTURA (ver `redondeo.ts`). Cuenta dentro de `pagado`, como
+   * las NC de un gasto: así todo lo que mira `total − pagado` la ve saldada. Se
+   * decide de nuevo cada vez que cambia lo que tiene aplicado: el que ya no
+   * corresponde se borra. Devuelve lo redondeado.
+   */
+  private async redondear(tx: any, comprobanteId: number, conPagos: number): Promise<number> {
+    const [c] = await tx.select({
+      id: comprobantes.id, tipo: comprobantes.tipo, letra: comprobantes.letra, puntoVenta: comprobantes.puntoVenta,
+      numero: comprobantes.numero, estado: comprobantes.estado, total: comprobantes.total,
+      proveedorId: comprobantes.proveedorId, modo: proveedores.modoCuenta,
+    }).from(comprobantes).innerJoin(proveedores, eq(proveedores.id, comprobantes.proveedorId))
+      .where(eq(comprobantes.id, comprobanteId)).limit(1);
+    const resto = c?.estado === 'confirmado' && c.modo === 'facturas'
+      ? restoRedondeo(c.total + (await this.ajusteDe(tx, comprobanteId)), conPagos)
+      : 0;
+    const [hay] = await tx.select({ importe: proveedorAjustes.importe }).from(proveedorAjustes)
+      .where(eq(proveedorAjustes.comprobanteId, comprobanteId)).limit(1);
+    if (money(-(hay?.importe ?? 0)) === resto) return resto;
+    if (hay) await tx.delete(proveedorAjustes).where(eq(proveedorAjustes.comprobanteId, comprobanteId));
+    if (resto) {
+      await tx.insert(proveedorAjustes).values({
+        proveedorId: c.proveedorId, comprobanteId, importe: -resto,
+        motivo: `Automático: a la ${etiquetaDoc(c)} le faltaban ${pesosAuditoria(resto)} y quedó paga (menos de $${TOPE_REDONDEO}).`,
+      });
+    }
+    return resto;
+  }
+
+  /** Antes de aplicarle otro pago: la factura vuelve a deber lo redondeado (al terminar se decide de nuevo). */
+  private async quitarRedondeo(tx: any, comprobanteId: number): Promise<number> {
+    const [r] = await tx.delete(proveedorAjustes).where(eq(proveedorAjustes.comprobanteId, comprobanteId))
+      .returning({ importe: proveedorAjustes.importe });
+    if (!r) return 0;
+    const redondeo = money(-r.importe);
+    await tx.update(comprobantes).set({ pagado: sql`round((${comprobantes.pagado} - ${redondeo})::numeric, 2)::float8` })
+      .where(eq(comprobantes.id, comprobanteId));
+    return redondeo;
   }
 
   /* ==================================================================== *
@@ -1741,7 +1784,7 @@ export class PagosProveedorService implements OnApplicationBootstrap {
          * esto es lo que se acepta.
          */
         const ajuste = await this.ajusteDe(tx, c.id);
-        saldoDoc = money(c.total + ajuste - c.pagado);
+        saldoDoc = money(c.total + ajuste - c.pagado + (await this.quitarRedondeo(tx, c.id)));
         /*
          * Una ND que ajusta una factura no se paga por su cuenta: su importe ya
          * está sumado en el saldo de esa factura. Pagarla aparte sería pagar dos
@@ -1805,7 +1848,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
          */
         const parteDeCoffit = pago.medio === 'pago_coffit'
           && Math.abs(importe - (await this.parteCoffitPendiente(tx, [c.id])).get(c.id)!) <= EPS;
-        const exentoDelModo = pago.esFlete || enAltaComprobante || consumePagoEntero || parteDeCoffit;
+        /* 5) EL PAGO REDONDEADO (26/12/2026): si le faltan menos de $10, la factura queda paga. */
+        const redondeado = restoRedondeo(saldoDoc, importe) > 0;
+        const exentoDelModo = pago.esFlete || enAltaComprobante || consumePagoEntero || parteDeCoffit || redondeado;
         if (!exentoDelModo && pago.proveedorId && Math.abs(importe - saldoDoc) > EPS) {
           const [provModo] = await tx.select({ modoCuenta: proveedores.modoCuenta })
             .from(proveedores).where(eq(proveedores.id, pago.proveedorId)).limit(1);
