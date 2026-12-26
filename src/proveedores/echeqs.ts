@@ -48,9 +48,14 @@ export const faltaCompromiso = sql<number>`case when proveedor_compromisos.compr
 /**
  * Lo que el echeq todavía no cubre de ninguna factura (0205): al cobrarse va a
  * cuenta del proveedor. Sumado a lo que falta de sus compromisos da su importe.
+ *
+ * EL QUE YA TIENE SU PAGO (26/12/2026): un echeq en cartera con `pago_id` espera
+ * al banco, pero su plata ya está descontada en la cuenta del proveedor. No le
+ * queda nada libre —ni se ofrece para otra factura ni suma a lo comprometido— y
+ * al debitarse solo cambia de estado: no crea otro pago.
  */
-export const sinFacturaEcheq = sql<number>`greatest(0, proveedor_echeqs.importe - coalesce((select sum(${faltaCompromiso})
-  from proveedor_compromisos where proveedor_compromisos.echeq_id = proveedor_echeqs.id and not proveedor_compromisos.pagado), 0))`;
+export const sinFacturaEcheq = sql<number>`case when proveedor_echeqs.pago_id is not null then 0 else greatest(0, proveedor_echeqs.importe - coalesce((select sum(${faltaCompromiso})
+  from proveedor_compromisos where proveedor_compromisos.echeq_id = proveedor_echeqs.id and not proveedor_compromisos.pagado), 0)) end`;
 
 /**
  * EL ECHEQ SE CAE, LA DEUDA NO. Cuando un echeq no se hizo, se anula o se
@@ -79,6 +84,7 @@ export async function imputarEcheqTx(
   if (!ECHEQ_EN_CARTERA.includes(e.estado)) {
     throw new BadRequestException(`El echeq N° ${e.numero} ya no está en la cartera: no se le imputan facturas.`);
   }
+  if (e.pagoId) throw new BadRequestException(`El echeq N° ${e.numero} ya es del pago #${e.pagoId}: no paga otra factura.`);
   const [r] = await tx.select({ t: sql<number>`coalesce(sum(${faltaCompromiso}), 0)` }).from(proveedorCompromisos).where(and(
     eq(proveedorCompromisos.echeqId, e.id),
     eq(proveedorCompromisos.pagado, false),

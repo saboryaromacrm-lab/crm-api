@@ -1884,6 +1884,13 @@
       "when": 1798848000000,
       "tag": "0268_echeq_del_pago",
       "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1798934400000,
+      "tag": "0269_echeqs_de_pagos_viejos",
+      "breakpoints": true
     }
   ]
 }

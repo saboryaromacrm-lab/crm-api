@@ -821,6 +821,9 @@ export class FinanzasProveedorService {
     if (e.estado === 'pendiente') {
       throw new BadRequestException('Ese echeq todavía no está confirmado: sus datos se cargan con «Confirmar».');
     }
+    if (e.pagoId && dto.importe != null && Math.abs(money(dto.importe) - e.importe) > EPS) {
+      throw new BadRequestException(`El importe es el del pago #${e.pagoId}, que ya está registrado: no se cambia desde el echeq.`);
+    }
     /* No baja de lo que ya cubre de sus facturas (0205): primero se le sacan facturas. */
     const cubre = money(e.importe - e.sinFactura);
     if (dto.importe != null && cubre - money(dto.importe) > EPS) {
@@ -899,6 +902,9 @@ export class FinanzasProveedorService {
         return this.getEcheq(id);
       }
       return this.cobrarEcheq(e, auth);
+    }
+    if (estado === 'anulado' && e.pagoId) {
+      throw new BadRequestException(`Ese echeq ya tiene su pago (#${e.pagoId}): anulá primero el pago, desde el estado de cuenta del proveedor.`);
     }
     await this.db.transaction(async (tx) => {
       const [movido] = await tx.update(proveedorEcheqs).set({ estado: estado as any })
@@ -980,6 +986,7 @@ export class FinanzasProveedorService {
         ? 'Ese echeq todavía no está confirmado: primero confirmalo con sus datos reales.'
         : 'Ese echeq ya no está en la cartera: sus facturas no se cambian.');
     }
+    if (e.pagoId) throw new BadRequestException(`Ese echeq es del pago #${e.pagoId}: las facturas que paga son las de ese pago.`);
     await this.db.transaction((tx) => this.repartirFacturas(tx, { ...e, proveedorId: e.proveedorId! }, dto.facturas, usuarioId));
     return this.getEcheq(id);
   }

@@ -2333,6 +2333,9 @@ export class PagosProveedorService implements OnApplicationBootstrap {
       await tx.update(proveedorEcheqs)
         .set({ estado: 'emitido', pagoId: null })
         .where(and(eq(proveedorEcheqs.pagoId, id), eq(proveedorEcheqs.delPago, false), eq(proveedorEcheqs.estado, 'cobrado')));
+      // El que todavía espera al banco queda como cualquiera de la cartera: al debitarse registra su pago.
+      await tx.update(proveedorEcheqs).set({ pagoId: null })
+        .where(and(eq(proveedorEcheqs.pagoId, id), eq(proveedorEcheqs.delPago, false), inArray(proveedorEcheqs.estado, ECHEQ_EN_CARTERA)));
       // Lo que este pago dejó libre lo cubre la otra plata sin aplicar (cuenta libre).
       await this.aplicarCuentaLibre(p.proveedorId, tx);
     });

@@ -428,7 +428,8 @@ export class PlataService {
       select coalesce(sum(importe) filter (where proveedor_id is null), 0) as terceros,
              count(*) filter (where proveedor_id is null)::int as "nTerceros",
              coalesce(sum(importe), 0) as total, count(*)::int as n, min(fecha_venc) as proximo
-        from proveedor_echeqs where estado in ('emitido', 'entregado')`));
+        /* Con pago_id su pago ya bajó la deuda: no es parte de ella. */
+        from proveedor_echeqs where pago_id is null and estado in ('emitido', 'entregado')`));
     return {
       proveedores, aFavor, deudores,
       gastosSinVitrina: r2(N(g?.s)), gastosSinVitrinaN: N(g?.n),
