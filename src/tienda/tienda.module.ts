@@ -69,6 +69,7 @@ import { VistaPreviaController, VistaPreviaService } from './vista-previa';
 import { describirPromo, puntoValido } from './barrios/reglas';
 import { clasificarLlegada } from '../web/origen-llegada';
 import { LinksTiendaService, rutaProductoTienda } from '../web/links';
+import { buscarListaX3, marcarCombinables, precioX3, unidadesPorGrupo, vaConX3 } from './x3';
 import { DIAS_BUSQUEDA, agendaEnvios, cuandoDe, excepcionesDe, localDeEnvios } from './horario-envio';
 
 const money = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
@@ -110,7 +111,7 @@ const CATALOGO_TTL_MS = 15_000;
  * costo queda solo SI hay uno.
  */
 export function sinPrecios(cat: any, ofertasConPrecio = true) {
-  const limpiar = ({ precio, oferta, precioKg, precioPaquete, ahorroPct, ahorroMinorista, ...resto }: any) => resto;
+  const limpiar = ({ precio, oferta, precioKg, precioPaquete, ahorroPct, ahorroMinorista, x3, ...resto }: any) => resto;
   return {
     ...cat, conPrecios: false, cliente: null, listaId: null, listaNombre: '', montoMinimoCamioneta: 0,
     hayMinimoEnvio: Number(cat.montoMinimoCamioneta) > 0,
@@ -122,8 +123,9 @@ export function sinPrecios(cat: any, ofertasConPrecio = true) {
      * pidiendo el ingreso (el sitio usa `conPrecios` para el carrito).
      * SOLO EN LA MINORISTA (9/12/2026): en la mayorista sería mostrarle el
      * precio mayorista a cualquiera; ahí se pasa `ofertasConPrecio = false`.
+     * La ESPECIAL X3 (28/12/2026) es un precio especial: se ve igual que una oferta.
      */
-    items: cat.items.map((it: any) => (ofertasConPrecio && it.promos?.length
+    items: cat.items.map((it: any) => (ofertasConPrecio && (it.promos?.length || it.x3)
       ? { ...it, precioVisible: true }
       : { ...limpiar(it), ...(it.variantes ? { variantes: it.variantes.map(limpiar) } : {}) })),
   };
@@ -173,11 +175,11 @@ type EntregaTienda = (typeof ENTREGAS_TIENDA)[number];
 /** En el modo minorista: retiro en el local o envío a domicilio (por dentro, el cadete). */
 const ENTREGAS_MINORISTA: Record<string, EntregaTienda> = { retiro: 'retiro', envio: 'cadete' };
 
-/** El descuento del barrio (0185) va en los renglones SIN oferta: uno en oferta ya tiene su beneficio y no se suman, como en la caja. */
-const conDescuentoBarrio = (items: any[], pct: number) => (pct > 0 ? items.map((it) => (it.ofertaId ? it : { ...it, descuento: pct })) : items);
+/** El descuento del barrio (0185) va en los renglones SIN oferta ni ESPECIAL X3: uno en oferta ya tiene su beneficio y no se suman, como en la caja. */
+const conDescuentoBarrio = (items: any[], pct: number) => (pct > 0 ? items.map((it) => (it.ofertaId || it.x3 ? it : { ...it, descuento: pct })) : items);
 /** Cuánto descuenta ese %, en pesos finales. */
 const montoDescuento = (items: any[], pct: number) => money(
-  items.filter((it) => !it.ofertaId).reduce((s, it) => s + it.cantidad * it.precioLista * (1 + it.iva / 100), 0) * pct / 100,
+  items.filter((it) => !it.ofertaId && !it.x3).reduce((s, it) => s + it.cantidad * it.precioLista * (1 + it.iva / 100), 0) * pct / 100,
 );
 
 /** El medio de pago que eligió el cliente (0190): solo los que la tienda coordina; cualquier otra cosa, ninguno. */
@@ -223,6 +225,8 @@ type Armado = {
   catalogo: any;
   pozos: Map<number, { sinTope: boolean; granelKg: number; armados: Map<number, number>; unidades?: number }>;
   listaDeOpcion: Map<string, { id: number; nombre: string }>;
+  /** La ESPECIAL X3 (28/12/2026): el renglón que llega a su mínimo se anota con esta lista. No se publica. */
+  listaX3: { id: number; nombre: string } | null;
 };
 
 @Injectable()
@@ -610,7 +614,7 @@ export class TiendaService {
       sitio,
     };
     const vacio = { ...comun, listaId: null, listaNombre: '', categorias: [], marcas: [], etiquetas: [], items: [] };
-    if (!listaTienda) return { catalogo: vacio, pozos: new Map(), listaDeOpcion: new Map() };
+    if (!listaTienda) return { catalogo: vacio, pozos: new Map(), listaDeOpcion: new Map(), listaX3: null };
     /** El mínimo de compra de una fila, en el modo: el minorista no tiene mínimos. */
     const minimo = (n: number) => (minorista ? 0 : n);
 
@@ -668,6 +672,10 @@ export class TiendaService {
     for (const arr of [...filasGranelProducto.values(), ...filasGranelPres.values()]) {
       arr.sort((a, b) => rangoLista.get(a.lista.id)! - rangoLista.get(b.lista.id)!);
     }
+    /* LA ESPECIAL X3 (28/12/2026): en la minorista, el precio llevando 3 al lado del de siempre (`x3.ts`). */
+    const listaX3 = minorista ? buscarListaX3(activas as any[]) : null;
+    const filaX3 = new Map<number, any>();
+    if (listaX3) for (const f of filas) if (f.listaId === listaX3.id && f.presentacionId == null) filaX3.set(f.productoId, f);
     const provsPorProducto = new Map<number, any[]>();
     for (const x of provs) {
       const arr = provsPorProducto.get(x.productoId);
@@ -837,6 +845,10 @@ export class TiendaService {
          * para el mostrador (`webStockMin`). Es el tope del carrito. */
         const disponibleParaWeb = sinTope ? null : Math.max(0, r3(stockDe(p.id, null) - (p.webStockMin || 0)));
         const disponibleWeb = sinTope || (disponibleParaWeb ?? 0) > 1e-9;
+        const fx3 = filaX3.get(p.id);
+        const x3 = fx3 ? precioX3({ id: p.id, marcaId: p.marcaId, gondola: pv.finalUnitario }, {
+          final: precioVentaFila(costoNeto, fx3, opts).finalUnitario, minimo: Number(fx3.unidadesMinimas) || 0, combinaMarca: !!listaX3.combinaMarca,
+        }) : null;
         items.push({
           ...base,
           unidad: 'u',
@@ -847,6 +859,7 @@ export class TiendaService {
           disponible: disponibleParaWeb,
           oferta: ofertaDe(null, pv.finalUnitario, 1, formasE[0].lista.id),
           reingreso: disponibleWeb && reingresados.has(p.id),
+          ...(x3 ? { x3 } : {}),
         });
         continue;
       }
@@ -1030,6 +1043,8 @@ export class TiendaService {
       if (ids.size) it.promos = [...ids];
     }
 
+    marcarCombinables(items);
+
     /* Lo que no se puede comprar, al final de cada listado (22/10/2026): el orden estable deja todo lo demás como estaba. */
     items.sort((a, b) => Number(!a.enStock) - Number(!b.enStock));
 
@@ -1063,7 +1078,7 @@ export class TiendaService {
       etiquetas: [...etiqMap.values()].sort(porNombre),
       items,
     };
-    return { catalogo: publico, pozos, listaDeOpcion };
+    return { catalogo: publico, pozos, listaDeOpcion, listaX3: listaX3 ? { id: listaX3.id, nombre: listaX3.nombre } : null };
   }
 
   /**
@@ -1131,7 +1146,7 @@ export class TiendaService {
     if (carritoIn.length > MAX_RENGLONES_PEDIDO) {
       throw new BadRequestException(`Un pedido no puede tener más de ${MAX_RENGLONES_PEDIDO} renglones.`);
     }
-    const { catalogo: cat, pozos, listaDeOpcion } = await this.armado(modo);
+    const { catalogo: cat, pozos, listaDeOpcion, listaX3 } = await this.armado(modo);
     const porId = new Map<number, any>(cat.items.map((i: any): [number, any] => [i.id, i]));
 
     /*
@@ -1254,12 +1269,16 @@ export class TiendaService {
       const o = de(r).oferta;
       if (o?.tipo === 'cantidad') grupoCantidad.set(o.id, (grupoCantidad.get(o.id) ?? 0) + r.cantidad * (r.v?.paquetesPorUnidad ?? 1));
     }
-    const totalRenglon = (r: Renglon) => {
+    const totalSinX3 = (r: Renglon) => {
       const x = de(r);
       if (!MULTI_UNIDAD.has(x.oferta?.tipo)) return r.cantidad * precioEfectivo(r);
       const n = r.v?.paquetesPorUnidad ?? 1;
       return totalConOferta(x.oferta, x.precio / n, r.cantidad * n, x.oferta.tipo === 'cantidad' ? grupoCantidad.get(x.oferta.id) : undefined);
     };
+    /* La ESPECIAL X3 (28/12/2026): si su grupo llegó, el renglón se cotiza con ESA lista, como en la caja. */
+    const grupoX3 = unidadesPorGrupo(resueltos.map((r) => ({ x3: r.prod.x3, cantidad: r.cantidad })));
+    const conX3 = (r: Renglon) => vaConX3(r.prod.x3, r.cantidad, grupoX3.get(r.prod.x3?.grupo) ?? 0, totalSinX3(r));
+    const totalRenglon = (r: Renglon) => (conX3(r) ? r.cantidad * r.prod.x3.precio : totalSinX3(r));
     const total = resueltos.reduce((a, r) => a + totalRenglon(r), 0);
 
     /*
@@ -1272,16 +1291,18 @@ export class TiendaService {
      */
     const items = resueltos.map((r) => {
       const iva = r.prod.iva ?? 21;
-      const x = de(r);
+      const x3 = conX3(r);
+      /* A precio X3 no hay oferta: es otra lista, no un descuento. */
+      const x = x3 ? { ...r.prod, precio: r.prod.x3.precio, oferta: null } : de(r);
       const unidadesStock = r.v ? (r.v.unidadesStock ?? (r.v.presentacionId == null ? r.v.kgPorUnidad : (r.v.paquetesPorUnidad || 1))) : 1;
       const esPorcentaje = x.oferta?.tipo === 'porcentaje' && x.oferta.precioOferta != null;
       const multi = MULTI_UNIDAD.has(x.oferta?.tipo);
-      const precioCompra = esPorcentaje || multi ? x.precio : precioEfectivo(r);
+      const precioCompra = esPorcentaje || multi ? x.precio : x.oferta?.precioOferta ?? x.precio;
       /* Varias unidades: el renglón va a precio lleno con el descuento que deja el total exacto (3×2 de 3 = 33,33 %). */
       const descuento = esPorcentaje ? money(100 * (1 - x.oferta.precioOferta / x.precio))
         : multi ? Math.round(1e6 * (1 - totalRenglon(r) / (r.cantidad * x.precio))) / 1e4 : 0;
       /* La lista de la opción (la caja de 5 puede ser Mayorista 2): con esa se cotizó y con esa cierra la caja. */
-      const lista = listaDeOpcion.get(`${r.prod.id}:${r.v ? r.v.clave : ''}`) ?? null;
+      const lista = x3 ? listaX3 : listaDeOpcion.get(`${r.prod.id}:${r.v ? r.v.clave : ''}`) ?? null;
       return {
         productoId: r.prod.id, presentacionId: r.v?.presentacionId ?? null,
         nombre: r.prod.nombre,
@@ -1292,6 +1313,8 @@ export class TiendaService {
         precioLista: Math.round((precioCompra / unidadesStock / (1 + iva / 100)) * 1e6) / 1e6,
         descuento, iva, lista: lista?.nombre ?? cat.listaNombre, listaId: lista?.id ?? cat.listaId ?? null,
         ofertaNombre: x.oferta?.nombre ?? '', ofertaId: x.oferta?.id ?? null,
+        /* Para los descuentos del barrio y los cupones cuenta como una oferta (ya es un precio especial). */
+        x3,
       };
     });
     return { cat, resueltos, de, nombreDe, total, items };
@@ -1554,7 +1577,7 @@ export class TiendaService {
   private async descuentoDelPedido(dto: any, c: Comprador, entrega: 'retiro' | 'envio', items: any[], tx?: Database) {
     const renglones = items.map((it) => ({
       productoId: it.productoId, ofertaId: it.ofertaId ?? null, cantidad: it.cantidad,
-      precioLista: it.precioLista, iva: it.iva, descuento: Number(it.descuento) || 0,
+      precioLista: it.precioLista, iva: it.iva, descuento: Number(it.descuento) || 0, x3: !!it.x3,
     }));
     const medioPago = medioDeTienda(dto?.medioPago);
     const pedido = {

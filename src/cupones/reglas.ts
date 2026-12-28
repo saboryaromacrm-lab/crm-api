@@ -78,6 +78,8 @@ export interface Renglon {
   /** De la oferta del renglón (si tiene): si es por vencer (NutriRescate) y su mecánica. */
   porVencer?: boolean;
   ofertaTipo?: string | null;
+  /** Va a precio de la ESPECIAL X3 (28/12/2026): para los descuentos es como una oferta común. */
+  x3?: boolean;
 }
 
 const c2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
@@ -136,7 +138,7 @@ export function errorDeCupon(c: Cupon): string | null {
  * común o por vencer) y, si el cupón las tiene, de sus marcas o categorías.
  */
 export function entra(c: Pick<Cupon, 'marcas' | 'categorias' | 'enOfertas' | 'enRescate'>, r: Renglon) {
-  if (r.ofertaId && !(r.porVencer ? c.enRescate : c.enOfertas)) return false;
+  if ((r.ofertaId || r.x3) && !(r.porVencer ? c.enRescate : c.enOfertas)) return false;
   const marcas = csv(c.marcas).map(Number);
   const cats = csv(c.categorias).map(Number);
   if (marcas.length && !(r.marcaId && marcas.includes(r.marcaId))) return false;
