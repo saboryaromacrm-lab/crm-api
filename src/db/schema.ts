@@ -1546,6 +1546,12 @@ export const transferencias = pgTable('transferencias', {
    */
   enterosListo: boolean('enteros_listo').notNull().default(false),
   granelListo: boolean('granel_listo').notNull().default(false),
+  /**
+   * ENVÍO SIN PEDIDO (0272): lo cargó el ORIGEN, nadie se lo pidió. Nace
+   * `preparada`, con todo su stock reservado y las listas confirmadas, y
+   * despacharlo es el visto bueno de administración.
+   */
+  esEnvio: boolean('es_envio').notNull().default(false),
 });
 
 export const transferenciaItems = pgTable('transferencia_items', {

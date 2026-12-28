@@ -1689,12 +1689,18 @@ export class InventarioService {
     return prodTipo === 'granel' ? 'granel' : 'enteros';
   }
 
+  /** Las dos puntas de una transferencia: existen, son distintas y ninguna está cerrada. */
+  private async rutaDeTransferencia(tx: any, origenId: number, destinoId: number) {
+    const [origen] = await tx.select().from(sucursales).where(eq(sucursales.id, origenId)).limit(1);
+    const [destino] = await tx.select().from(sucursales).where(eq(sucursales.id, destinoId)).limit(1);
+    if (!origen || !destino || origen.id === destino.id) throw new BadRequestException('Elegí origen y destino distintos.');
+    if (!origen.activa || !destino.activa) throw new BadRequestException(`${(!origen.activa ? origen : destino).nombre} está desactivada: el local cerró. Elegí otro.`);
+    return { origen, destino };
+  }
+
   async crearTransferencia(o: any) {
     return this.db.transaction(async (tx) => {
-      const [origen] = await tx.select().from(sucursales).where(eq(sucursales.id, o.origenId)).limit(1);
-      const [destino] = await tx.select().from(sucursales).where(eq(sucursales.id, o.destinoId)).limit(1);
-      if (!origen || !destino || origen.id === destino.id) throw new BadRequestException('Elegí origen y destino distintos.');
-      if (!origen.activa || !destino.activa) throw new BadRequestException(`${(!origen.activa ? origen : destino).nombre} está desactivada: el local cerró. Elegí otro.`);
+      const { origen, destino } = await this.rutaDeTransferencia(tx, o.origenId, o.destinoId);
       const items = (o.items || []).filter((it: any) => Number(it.cantidad) > 0);
       if (!items.length) throw new BadRequestException('Agregá al menos un ítem con cantidad.');
       await exigirNoExclusivoCoffit(tx, items.map((it: any) => it.productoId), 'pedir entre sucursales');
@@ -1784,6 +1790,8 @@ export class InventarioService {
         eq(transferencias.destinoId, destinoId),
         ne(transferencias.estado, 'borrador'),
         ne(transferencias.estado, 'cancelada'),
+        // Lo que el origen mandó sin que se lo pidan (0272) no es un pedido de este local.
+        eq(transferencias.esEnvio, false),
       ))
       .orderBy(desc(transferencias.fecha))
       .limit(1);
@@ -1899,10 +1907,7 @@ export class InventarioService {
   /** El borrador de esa ruta, o uno nuevo. Idempotente: llamarlo dos veces da el mismo. */
   async borradorTransferencia(o: { origenId: number; destinoId: number; usuarioId?: number }) {
     return this.db.transaction(async (tx) => {
-      const [origen] = await tx.select().from(sucursales).where(eq(sucursales.id, o.origenId)).limit(1);
-      const [destino] = await tx.select().from(sucursales).where(eq(sucursales.id, o.destinoId)).limit(1);
-      if (!origen || !destino || origen.id === destino.id) throw new BadRequestException('Elegí origen y destino distintos.');
-      if (!origen.activa || !destino.activa) throw new BadRequestException(`${(!origen.activa ? origen : destino).nombre} está desactivada: el local cerró. Elegí otro.`);
+      const { origen, destino } = await this.rutaDeTransferencia(tx, o.origenId, o.destinoId);
 
       const buscar = async () => {
         const [t] = await tx.select().from(transferencias).where(and(
@@ -1934,6 +1939,57 @@ export class InventarioService {
     });
   }
 
+  /** Los renglones que mandó la pantalla (del pedido o del envío), validados y con su producto: cada paquete, de su producto; paquetes y unidades, enteros. */
+  private async renglonesValidos(tx: any, items: any[] | undefined, accion: string) {
+    const crudos = Array.isArray(items) ? items : [];
+    if (crudos.length > 300) throw new BadRequestException('Demasiados renglones en un pedido (máximo 300).');
+
+    /*
+     * LOS PRODUCTOS Y LOS PAQUETES DE TODOS LOS RENGLONES, EN DOS CONSULTAS.
+     *
+     * Esto corre en cada guardado automático del pedido —cada vez que el
+     * cajero deja de tipear un segundo— y hacía dos viajes a la base POR
+     * RENGLÓN, con la transacción abierta: un pedido de 150 renglones eran
+     * 300 consultas en fila por cada cantidad que se tocaba, y con dos
+     * locales armando su pedido a la vez la API se quedaba sin conexiones
+     * para las cajas. Las validaciones son las mismas, en el mismo orden;
+     * solo cambia que la base se consulta una vez.
+     */
+    const prodIds = crudos.map((it) => Number(it.productoId)).filter((n) => Number.isInteger(n) && n > 0);
+    const presIds = crudos.map((it) => (it.presId ? Number(it.presId) : 0)).filter((n) => Number.isInteger(n) && n > 0);
+    const [prods, press] = await Promise.all([
+      prodIds.length
+        ? tx.select({ id: productos.id, nombre: productos.nombre, tipo: productos.tipo }).from(productos).where(inArray(productos.id, [...new Set(prodIds)]))
+        : [],
+      presIds.length
+        ? tx.select({ id: presentaciones.id, productoId: presentaciones.productoId })
+          .from(presentaciones).where(inArray(presentaciones.id, [...new Set(presIds)]))
+        : [],
+    ]);
+    const existe = new Set(prods.map((p: any) => p.id));
+    await exigirNoExclusivoCoffit(tx, [...existe] as number[], accion);
+    const prodDe = new Map<number, any>(prods.map((p: any): [number, any] => [p.id, p]));
+    const duenoDePres = new Map<number, number>(press.map((p: any): [number, number] => [p.id, p.productoId]));
+
+    const filas: { prod: any; productoId: number; presentacionId: number | null; cantidad: number; cantidadPreparada: number }[] = [];
+    for (const it of crudos) {
+      const prodId = Number(it.productoId);
+      if (!Number.isInteger(prodId) || prodId <= 0) continue;
+      if (!existe.has(prodId)) throw new BadRequestException('Hay un renglón con un producto que ya no existe.');
+      const cant = Number(it.cantidad);
+      if (!Number.isFinite(cant) || cant < 0) throw new BadRequestException('Cantidad inválida en un renglón.');
+      let presId: number | null = it.presId ? Number(it.presId) : null;
+      if (presId) {
+        // La presentación tiene que ser DE ESE producto: un id ajeno pediría
+        // "5 paquetes de 250 g" de algo que no los tiene.
+        if (duenoDePres.get(presId) !== prodId) throw new BadRequestException('Una presentación elegida no es de su producto.');
+      }
+      this.exigirEntero(prodDe.get(prodId), presId, cant);
+      filas.push({ prod: prodDe.get(prodId), productoId: prodId, presentacionId: presId, cantidad: cant, cantidadPreparada: cant });
+    }
+    return filas;
+  }
+
   /**
    * Guarda el borrador COMPLETO: la lista que manda el modal reemplaza la que
    * había. Un solo endpoint en vez de agregar/editar/quitar renglón por
@@ -1946,55 +2002,7 @@ export class InventarioService {
   async guardarBorrador(id: number, o: { items?: any[]; observaciones?: string; usuarioId?: number }, soloSuc?: number | null) {
     return this.db.transaction(async (tx) => {
       const t = await this.borradorVigente(tx, id, soloSuc);
-      const crudos = Array.isArray(o.items) ? o.items : [];
-      if (crudos.length > 300) throw new BadRequestException('Demasiados renglones en un pedido (máximo 300).');
-
-      /*
-       * LOS PRODUCTOS Y LOS PAQUETES DE TODOS LOS RENGLONES, EN DOS CONSULTAS.
-       *
-       * Esto corre en cada guardado automático del pedido —cada vez que el
-       * cajero deja de tipear un segundo— y hacía dos viajes a la base POR
-       * RENGLÓN, con la transacción abierta: un pedido de 150 renglones eran
-       * 300 consultas en fila por cada cantidad que se tocaba, y con dos
-       * locales armando su pedido a la vez la API se quedaba sin conexiones
-       * para las cajas. Las validaciones son las mismas, en el mismo orden;
-       * solo cambia que la base se consulta una vez.
-       */
-      const prodIds = crudos.map((it) => Number(it.productoId)).filter((n) => Number.isInteger(n) && n > 0);
-      const presIds = crudos.map((it) => (it.presId ? Number(it.presId) : 0)).filter((n) => Number.isInteger(n) && n > 0);
-      const [prods, press] = await Promise.all([
-        prodIds.length
-          ? tx.select({ id: productos.id, nombre: productos.nombre, tipo: productos.tipo }).from(productos).where(inArray(productos.id, [...new Set(prodIds)]))
-          : [],
-        presIds.length
-          ? tx.select({ id: presentaciones.id, productoId: presentaciones.productoId })
-            .from(presentaciones).where(inArray(presentaciones.id, [...new Set(presIds)]))
-          : [],
-      ]);
-      const existe = new Set(prods.map((p: any) => p.id));
-      await exigirNoExclusivoCoffit(tx, [...existe] as number[], 'pedir entre sucursales');
-      const prodDe = new Map<number, any>(prods.map((p: any): [number, any] => [p.id, p]));
-      const duenoDePres = new Map<number, number>(press.map((p: any): [number, number] => [p.id, p.productoId]));
-
-      const filas: any[] = [];
-      for (const it of crudos) {
-        const prodId = Number(it.productoId);
-        if (!Number.isInteger(prodId) || prodId <= 0) continue;
-        if (!existe.has(prodId)) throw new BadRequestException('Hay un renglón con un producto que ya no existe.');
-        const cant = Number(it.cantidad);
-        if (!Number.isFinite(cant) || cant < 0) throw new BadRequestException('Cantidad inválida en un renglón.');
-        let presId: number | null = it.presId ? Number(it.presId) : null;
-        if (presId) {
-          // La presentación tiene que ser DE ESE producto: un id ajeno pediría
-          // "5 paquetes de 250 g" de algo que no los tiene.
-          if (duenoDePres.get(presId) !== prodId) throw new BadRequestException('Una presentación elegida no es de su producto.');
-        }
-        this.exigirEntero(prodDe.get(prodId), presId, cant);
-        filas.push({
-          transferenciaId: t.id, productoId: prodId, presentacionId: presId,
-          cantidad: cant, cantidadPreparada: cant,
-        });
-      }
+      const filas = (await this.renglonesValidos(tx, o.items, 'pedir entre sucursales')).map(({ prod, ...f }) => ({ ...f, transferenciaId: t.id }));
 
       await tx.delete(transferenciaItems).where(eq(transferenciaItems.transferenciaId, t.id));
       if (filas.length) await tx.insert(transferenciaItems).values(filas);
@@ -2103,6 +2111,8 @@ export class InventarioService {
     // Contra el ORIGEN: preparar es sacar mercadería del propio depósito.
     this.exigirLado(t, soloSuc, 'origenId');
     if (t.estado !== 'preparada') throw new BadRequestException('Solo se edita durante la preparación.');
+    /* Un envío (0272) ya se cargó con lo que se apartó, y es lo que administración aprueba: no cambia en el medio. */
+    if (t.esEnvio) throw new BadRequestException('Este envío espera el visto bueno: para cambiarlo, anulalo y cargalo de nuevo.');
     return t;
   }
 
@@ -2264,23 +2274,83 @@ export class InventarioService {
       for (const { it, prod } of mios) {
         // Recortado a 0 por falta de stock: no queda nada que apartar.
         if (!(it.cantidadPreparada > 1e-9)) continue;
-        if (o.listo) {
-          await this.move(tx, { productoId: it.productoId, sucursalId: t.origenId, presentacionId: it.presentacionId }, 'disponible', 'comprometido', it.cantidadPreparada);
-        } else {
-          await this.move(tx, { productoId: it.productoId, sucursalId: t.origenId, presentacionId: it.presentacionId }, 'comprometido', 'disponible', it.cantidadPreparada);
-        }
-        await this.mov(tx, {
-          tipo: 'transferencia', productoId: it.productoId, sucursalId: t.origenId, presentacionId: it.presentacionId, signo: 0,
-          cantidad: it.cantidadPreparada, unidad: this.unidadDe(prod.tipo, it.presentacionId),
-          estadoDesde: o.listo ? 'disponible' : 'comprometido', estadoHacia: o.listo ? 'comprometido' : 'disponible',
-          sucursalDestinoId: t.destinoId, refTransferenciaId: t.id, usuarioId: o.usuarioId ?? null,
-          descripcion: o.listo
-            ? `${t.codigo}: lista ${etiqueta} confirmada, stock reservado`
-            : `${t.codigo}: lista ${etiqueta} desconfirmada, stock liberado`,
-        });
+        await this.reservarRenglon(tx, t, it, prod, o.listo, o.usuarioId, o.listo
+          ? `lista ${etiqueta} confirmada, stock reservado`
+          : `lista ${etiqueta} desconfirmada, stock liberado`);
       }
       return { ok: true, tipo: o.tipo, listo: o.listo, armados, recortes };
     });
+  }
+
+  /** Aparta lo preparado de un renglón en el origen (disponible → comprometido), o lo suelta, con su movimiento. */
+  private async reservarRenglon(tx: any, t: any, it: any, prod: any, reservar: boolean, usuarioId: number | null | undefined, detalle: string) {
+    const [desde, hacia]: [EstadoStock, EstadoStock] = reservar ? ['disponible', 'comprometido'] : ['comprometido', 'disponible'];
+    await this.move(tx, { productoId: it.productoId, sucursalId: t.origenId, presentacionId: it.presentacionId }, desde, hacia, it.cantidadPreparada);
+    await this.mov(tx, {
+      tipo: 'transferencia', productoId: it.productoId, sucursalId: t.origenId, presentacionId: it.presentacionId, signo: 0,
+      cantidad: it.cantidadPreparada, unidad: this.unidadDe(prod.tipo, it.presentacionId),
+      estadoDesde: desde, estadoHacia: hacia,
+      sucursalDestinoId: t.destinoId, refTransferenciaId: t.id, usuarioId: usuarioId ?? null,
+      descripcion: `${t.codigo}: ${detalle}`,
+    });
+  }
+
+  /* ------------------- Envío sin pedido (0272) ------------------- */
+
+  /**
+   * MANDAR SIN QUE LO PIDAN (28/12/2026, pedido del dueño). Lo carga el que
+   * TIENE la mercadería, así que se saltea la demanda y la preparación: lo que
+   * carga es lo que apartó. Nace `preparada`, con todo reservado y las listas
+   * confirmadas, y espera el visto bueno: despachar, que es de administración
+   * (`avanzarTransferencia`). Cargado por un jefe ya lo tiene, y sale directo.
+   * De ahí en más es una transferencia como cualquiera.
+   *
+   * No fracciona ni recorta, a diferencia de `confirmarListaTransferencia`: el
+   * que manda está viendo lo que tiene, y lo que no alcanza se rechaza.
+   */
+  async crearEnvio(o: { origenId: number; destinoId: number; items: any[]; observaciones?: string; usuarioId?: number }, esJefe = false) {
+    return this.db.transaction(async (tx) => {
+      const { origen, destino } = await this.rutaDeTransferencia(tx, o.origenId, o.destinoId);
+      const filas = (await this.renglonesValidos(tx, o.items, 'enviar entre sucursales')).filter((f) => f.cantidad > 1e-9);
+      if (!filas.length) throw new BadRequestException('Agregá al menos un producto con cantidad.');
+
+      const listas = new Set(filas.map((f) => this.listaDe(f.prod.tipo)));
+      const estado = esJefe ? 'transito' as const : 'preparada' as const;
+      const [nueva] = await tx.insert(transferencias).values({
+        origenId: origen.id, destinoId: destino.id, usuarioId: o.usuarioId ?? null, estado, esEnvio: true,
+        observaciones: (o.observaciones ?? '').trim(), enterosListo: listas.has('enteros'), granelListo: listas.has('granel'),
+      }).returning();
+      const t = { ...nueva, codigo: 'TR' + String(nueva.id).padStart(4, '0') };
+      await tx.update(transferencias).set({ codigo: t.codigo }).where(eq(transferencias.id, t.id));
+      const items = await tx.insert(transferenciaItems)
+        .values(filas.map(({ prod, ...f }) => ({ ...f, transferenciaId: t.id }))).returning();
+
+      for (const { prod, ...f } of filas) {
+        const hay = await this.cant(tx, f.productoId, origen.id, f.presentacionId, 'disponible');
+        if (hay + 1e-9 < f.cantidad && !(await this.stockLibre(tx, f.productoId))) {
+          throw new BadRequestException(
+            `${prod.nombre}: en ${origen.nombre} hay ${this.fmtCant(prod.tipo, f.presentacionId, Math.max(0, hay))} y querés enviar ${this.fmtCantFin(prod.tipo, f.presentacionId, f.cantidad)}.`,
+          );
+        }
+        await this.reservarRenglon(tx, t, f, prod, true, o.usuarioId, `envío a ${destino.nombre}, stock reservado`);
+      }
+      await tx.insert(transferenciaHist).values({ transferenciaId: t.id, estado: 'preparada', usuarioId: o.usuarioId ?? null });
+      if (esJefe) {
+        await this.despacharTransferencia(tx, t, items, o.usuarioId);
+        await tx.insert(transferenciaHist).values({ transferenciaId: t.id, estado: 'transito', usuarioId: o.usuarioId ?? null });
+      }
+      return { ok: true, id: t.id, codigo: t.codigo, estado };
+    });
+  }
+
+  /** Los envíos que esperan el visto bueno, del más nuevo al más viejo: el aviso de arriba de la administración. */
+  async enviosPorAprobar(): Promise<{ id: number; codigo: string; fecha: string; origen: string; destino: string }[]> {
+    const r: any = await this.db.execute(sql`
+      SELECT t.id, t.codigo, t.fecha, o.nombre AS origen, d.nombre AS destino
+        FROM transferencias t JOIN sucursales o ON o.id = t.origen_id JOIN sucursales d ON d.id = t.destino_id
+       WHERE t.es_envio AND t.estado = 'preparada'
+       ORDER BY t.fecha DESC, t.id DESC`);
+    return r.rows ?? r;
   }
 
   /**
@@ -2815,13 +2885,17 @@ export class InventarioService {
     });
   }
 
-  /** `esJefe`: cancelar es de administración, como en la pantalla (ver `avanzarTransferencia`). */
+  /**
+   * `esJefe`: cancelar es de administración, como en la pantalla (ver
+   * `avanzarTransferencia`). Salvo el envío sin pedido (0272): el local que lo
+   * cargó lo puede anular mientras espera el visto bueno.
+   */
   async cancelarTransferencia(id: number, usuarioId?: number, soloSuc?: number | null, esJefe = false) {
-    if (!esJefe) throw new ForbiddenException('Cancelar un pedido es de administración.');
     return this.db.transaction(async (tx) => {
       // Con candado, por lo mismo que al avanzar: libera según marcas que nadie cambia en el medio.
       const [t] = await tx.select().from(transferencias).where(eq(transferencias.id, id)).limit(1).for('update');
       if (!t) throw new NotFoundException('Transferencia inexistente.');
+      if (!esJefe && !t.esEnvio) throw new ForbiddenException('Cancelar un pedido es de administración.');
       // Cancelar libera la reserva del ORIGEN: es de quien la preparó.
       this.exigirLado(t, soloSuc, 'origenId');
       // El borrador no se cancela: se descarta y se borra (nunca fue documento).

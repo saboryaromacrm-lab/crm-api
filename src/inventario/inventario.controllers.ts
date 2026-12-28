@@ -38,7 +38,7 @@ import {
 } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import {
-  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString,
+  ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString,
   Matches, Max, MaxLength, Min, ValidateNested,
 } from 'class-validator';
 import { Auth, Permiso, Sesion } from '../auth/auth.decoradores';
@@ -185,6 +185,14 @@ class ItemBorradorDto {
 class GuardarBorradorDto {
   @IsOptional() @IsArray() @ArrayMaxSize(MAX_ITEMS) @ValidateNested({ each: true }) @Type(() => ItemBorradorDto)
   items?: ItemBorradorDto[];
+  @IsOptional() @IsString() @MaxLength(500) observaciones?: string;
+}
+
+class CrearEnvioDto {
+  @IsInt() destinoId!: number;
+  @IsOptional() @IsInt() origenId?: number;
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(MAX_ITEMS) @ValidateNested({ each: true }) @Type(() => ItemBorradorDto)
+  items!: ItemBorradorDto[];
   @IsOptional() @IsString() @MaxLength(500) observaciones?: string;
 }
 
@@ -610,6 +618,26 @@ export class TransferenciasController {
     return this.inv.descartarBorrador(id, soloSuSucursal(sesion));
   }
 
+  /**
+   * ENVIAR SIN QUE LO PIDAN (0272): lo carga el que tiene la mercadería. El
+   * ORIGEN es siempre la sucursal de la sesión (el jefe elige), como el destino
+   * en el pedido. Mismo permiso que pedir y recibir: es el trabajo del local.
+   */
+  @Post('envio')
+  @Permiso('pedidos')
+  crearEnvio(@Body() dto: CrearEnvioDto, @Auth() sesion: Sesion) {
+    return this.inv.crearEnvio({
+      ...dto, origenId: Number(sucursalDeOperacion(sesion, dto.origenId)), usuarioId: sesion.usuarioId,
+    }, esJefe(sesion));
+  }
+
+  /** Los envíos que esperan el visto bueno: los aprueba administración, así que solo ella los lista. */
+  @Get('por-aprobar')
+  porAprobar(@Auth() sesion: Sesion) {
+    if (!esJefe(sesion)) throw new ForbiddenException('El visto bueno de los envíos es de administración.');
+    return this.inv.enviosPorAprobar();
+  }
+
   /** Avanza el estado. Es la preparación: se compara contra el ORIGEN. */
   @Post(':id/avanzar')
   @Permiso('preparar')
@@ -667,9 +695,9 @@ export class TransferenciasController {
     return this.inv.recibirTransferencia(id, { ...(dto ?? {}), usuarioId: sesion.usuarioId }, soloSuSucursal(sesion), esJefe(sesion));
   }
 
-  /** Cancelar libera la reserva del ORIGEN. Es de administración (ver el servicio). */
+  /** Cancelar libera la reserva del ORIGEN. Es de administración, salvo el envío propio que espera el visto bueno (ver el servicio). */
   @Post(':id/cancelar')
-  @Permiso('preparar')
+  @Permiso('preparar', 'pedidos')
   cancelar(@Param('id', ParseIntPipe) id: number, @Auth() sesion: Sesion) {
     return this.inv.cancelarTransferencia(id, sesion.usuarioId, soloSuSucursal(sesion), esJefe(sesion));
   }
