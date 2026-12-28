@@ -3,7 +3,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { convertir } from './ingredientes.module';
+import { convertir, renglonCoffitcost } from './ingredientes.module';
 
 const horma = { contenido: 3500, contenidoUnidad: 'g', unidadCosto: 'kg' };
 
@@ -37,4 +37,13 @@ test('convertir: el lomo de Paladini — 3 piezas, 3,7 kg: el kilo sale del peso
   /* $20.015,33 con IVA cada pieza. Sin los kilos, el envase de 3.700 g daba el kilo a $5.409. */
   assert.equal(convertir(20015.33, 'entero', ing), 5409.5486);
   assert.equal(Math.round(convertir(20015.33, 'entero', ing, 3.7 / 3)! * 100) / 100, 16228.65);
+});
+
+test('el renglón que viaja a Coffit: nombre de allá, costo, unidad y el proveedor del comprobante', () => {
+  const f = { nombre: 'QUESO PATEGRAS MILKAUT', nombreCoffit: '', costoConvertido: 11500, unidadCosto: 'kg', comprobante: { proveedor: ' Lácteos Norte ' } };
+  assert.deepEqual(renglonCoffitcost(f), { nombre: 'QUESO PATEGRAS MILKAUT', costo: 11500, unidad: 'kg', proveedor: 'Lácteos Norte' });
+  assert.deepEqual(
+    renglonCoffitcost({ ...f, nombreCoffit: 'Queso pategras', costoConvertido: 1150, unidadCosto: '100g', comprobante: { proveedor: '' } }),
+    { nombre: 'Queso pategras', costo: 11.5, unidad: 'g' }, // sin proveedor no va el campo vacío
+  );
 });

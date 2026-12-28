@@ -75,6 +75,20 @@ function paraCoffitcost(costo: number, unidad: string): { costo: number; unidad:
   if (unidad === '100ml') return { costo: r4(costo / 100), unidad: 'ml' };
   return { costo: r4(costo), unidad };
 }
+/**
+ * Un renglón del envío: `{ nombre, costo, unidad, proveedor }`. El proveedor (28/12/2026,
+ * pedido del dueño) es el del comprobante del que sale ESE costo; sin nombre, no viaja.
+ */
+export function renglonCoffitcost(f: {
+  nombre: string; nombreCoffit?: string | null; costoConvertido: number; unidadCosto: string; comprobante?: { proveedor: string } | null;
+}) {
+  const proveedor = (f.comprobante?.proveedor ?? '').trim();
+  return {
+    nombre: (f.nombreCoffit || f.nombre).trim(),
+    ...paraCoffitcost(f.costoConvertido, f.unidadCosto),
+    ...(proveedor ? { proveedor } : {}),
+  };
+}
 
 export type CostoComprobante = {
   costoBase: number;           // $ por unidad base: por unidad (entero) o por kg (granel)
@@ -336,12 +350,12 @@ export class IngredientesService implements OnModuleInit, OnModuleDestroy {
 
   /* ------------------------------ CoffitCost ------------------------------ */
 
-  /** Lo que se le manda: solo los ingredientes con costo, con el nombre de CoffitCost. */
+  /** Lo que se le manda: solo los ingredientes con costo, con el nombre de CoffitCost y el proveedor. */
   async paraEnviar() {
     const filas = await this.listar();
     const costos = filas
       .filter((f) => f.costoConvertido != null && f.costoConvertido > 0)
-      .map((f) => ({ nombre: (f.nombreCoffit || f.nombre).trim(), ...paraCoffitcost(f.costoConvertido!, f.unidadCosto) }))
+      .map(renglonCoffitcost)
       .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
     const firma = createHash('sha256').update(JSON.stringify(costos)).digest('hex');
     return { costos, firma, sinCosto: filas.filter((f) => f.costoConvertido == null).length };
