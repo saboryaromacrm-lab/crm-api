@@ -109,6 +109,8 @@ export const CATALOGO_PERMISOS = [
       /* 0193: la IA de ofertas, combos, fechas comerciales, tienda online y vencimientos. */
       { clave: 'ventas.asesor', nombre: 'Asesor comercial (IA)' },
       { clave: 'ventas.cambios', nombre: 'Cambios de precio' },
+      /* 28/12/2026: la sección sola, sin la llave de Compras › Productos (que edita fichas y costos). */
+      { clave: 'ventas.especial_x3', nombre: 'ESPECIAL X3 (productos de la lista, carteles y lo vendido, con la ganancia)' },
       { clave: 'ventas.configuracion', nombre: 'Configuración de ventas' },
     ],
     acciones: [

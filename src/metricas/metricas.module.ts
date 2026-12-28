@@ -501,7 +501,7 @@ export class VariacionesController {
 
 /** Ventas › ESPECIAL X3 › Ventas (18/12/2026): con la misma llave que la sección X3. */
 @Controller('ventas-de-lista')
-@Permiso('compras.productos')
+@Permiso('compras.productos', 'ventas.especial_x3')
 export class VentasDeListaController {
   constructor(private readonly svc: MetricasService) {}
 
