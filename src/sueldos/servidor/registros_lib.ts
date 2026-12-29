@@ -440,7 +440,9 @@ export async function vacacionBorrar(ctx: Ctx, id: number): Promise<Record<strin
 }
 
 /** Arma los reemplazos día por día de unas vacaciones con el "reemplazo de todo el período". No toca lo puesto a mano
- *  ni lo de un mes cerrado. {dias, sinCubrir: [fechas]}. */
+ *  ni lo de un mes cerrado. {dias, sinCubrir: [fechas]}.
+ *  SIN horas extra (29/12/2026, pedido del dueño): el que cubre solo rota. Si un día corresponde pagarlas, se tilda
+ *  en ese día (acción `reemplazo`). */
 export async function vacRegenerar(ctx: Ctx, vacId: number): Promise<{ dias: number; sinCubrir: string[] }> {
   const v = await ctx.db.fila<Fila>('SELECT id, emp_id, desde, hasta, reemplazo_id FROM sue_vacaciones WHERE id = ?', vacId);
   if (!v) return { dias: 0, sinCubrir: [] };
@@ -461,7 +463,7 @@ export async function vacRegenerar(ctx: Ctx, vacId: number): Promise<{ dias: num
     if (!rep) { sinCubrir.push(f); continue; }
     if ((await reemplazanteOk(ctx, aus!, rep, f, 0)) !== '') { sinCubrir.push(f); continue; }
     await ctx.db.ejecutar(`INSERT INTO sue_reemplazos (fecha, franja, ausente_id, reemplazo_id, motivo, vac_id, manual, horas, extra, local_id)
-        VALUES (?, 0, ?, ?, 'vacaciones', ?, 0, ?, 1, ?)`, f, intval(aus!.id), intval(rep.id), vacId, horas, await localEn(ctx, intval(aus!.id), f));
+        VALUES (?, 0, ?, ?, 'vacaciones', ?, 0, ?, 0, ?)`, f, intval(aus!.id), intval(rep.id), vacId, horas, await localEn(ctx, intval(aus!.id), f));
   }
   return { dias: dias.length, sinCubrir };
 }
