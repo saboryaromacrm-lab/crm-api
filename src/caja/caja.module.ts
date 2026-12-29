@@ -27,7 +27,7 @@ import { exigirFirma, resolverOperador } from '../usuarios/usuarios.module';
 import { cajerosDelTurno, exigirQuienCierra, quienesCierran } from './cajeros';
 import { AuditoriaModule, AuditoriaService } from '../auditoria/auditoria.module';
 import { GastosModule, GastosService } from '../gastos/gastos.module';
-import { type ConceptoRegla, esConceptoAdelanto, esConceptoCambio, esConceptoSueldo, exigirConcepto, textoConcepto } from '../cashflow/conceptos';
+import { type ConceptoRegla, esConceptoAdelanto, esConceptoCambio, esConceptoDeposito, esConceptoSueldo, exigirConcepto, exigirProveedor, textoConcepto } from '../cashflow/conceptos';
 import { empleadoDelMovimiento } from '../personal/personal';
 import { cerrarHastaDe, diaEnPalabras, plazoDelTurno } from './plazo';
 import { sinCambiosPendientes } from '../ventas/cambio';
@@ -306,6 +306,8 @@ class MovimientoCajaDto {
   @IsOptional() @IsInt() personalId?: number;
   /** El mes que se paga ('AAAA-MM'), obligatorio con un concepto de pago de sueldo. */
   @IsOptional() @IsString() sueldoMes?: string;
+  /** Un depósito que fue a una cuenta nuestra y no a un proveedor (29/12/2026). */
+  @IsOptional() @IsBoolean() aMiCuenta?: boolean;
   /** El motivo a mano de antes del 0192: ya no alcanza solo (una pantalla vieja recibe el aviso). */
   @IsOptional() @IsString() motivo?: string;
   @IsOptional() @IsInt() usuarioId?: number;
@@ -324,6 +326,8 @@ class MovimientoPosteriorDto {
   @IsOptional() @IsInt() personalId?: number;
   /** El mes que se paga ('AAAA-MM'), obligatorio con un concepto de pago de sueldo. */
   @IsOptional() @IsString() sueldoMes?: string;
+  /** Un depósito que fue a una cuenta nuestra y no a un proveedor (29/12/2026). */
+  @IsOptional() @IsBoolean() aMiCuenta?: boolean;
   @IsBoolean() confirmado!: boolean;
 }
 class AnularPosteriorDto {
@@ -404,7 +408,7 @@ export class CajaService {
   }
 
   /** El concepto pedido, si se puede usar en la caja de un local. */
-  private async conceptoDeCaja(conceptoId: number | undefined): Promise<ConceptoRegla & { id: number }> {
+  private async conceptoDeCaja(conceptoId: number | undefined): Promise<ConceptoRegla & { id: number; aplicaProveedor: boolean }> {
     if (!conceptoId) throw new BadRequestException('Elegí el concepto del movimiento (si no ves la lista, actualizá la pantalla).');
     const [c] = await this.db.select().from(cashflowConceptos).where(eq(cashflowConceptos.id, conceptoId)).limit(1);
     if (!c) throw new BadRequestException('Ese concepto no existe.');
@@ -1139,7 +1143,9 @@ export class CajaService {
     if (importe <= 0) throw new BadRequestException('El importe debe ser mayor a 0.');
     /* SIEMPRE UN CONCEPTO (0192): el de la lista y, si la pide, la descripción. */
     const c = await this.conceptoDeCaja(dto.conceptoId);
-    const { personalId, detalle, sueldoMes } = await empleadoDelMovimiento(this.db, c, dto.personalId, exigirConcepto(c, dto.tipo, dto.detalle), dto.sueldoMes);
+    const escrito = exigirConcepto(c, dto.tipo, dto.detalle);
+    exigirProveedor(c, dto.aMiCuenta);
+    const { personalId, detalle, sueldoMes } = await empleadoDelMovimiento(this.db, c, dto.personalId, escrito, dto.sueldoMes);
     // El relevo (0088): el ingreso/egreso manual lo firma quien está en la caja.
     const autor = await resolverOperador(this.db, dto.operadorId, dto.usuarioId);
     if (c.clase === 'gasto') return this.egresoComoGasto(id, c, detalle, personalId, sueldoMes, importe, autor, sesion, sucursalSesion);
@@ -1224,6 +1230,11 @@ export class CajaService {
       throw new BadRequestException(`«${c.nombre}» es un gasto: después del cierre no se carga desde acá. Cargá el gasto en Gastos (pagado) y asentá acá el egreso con un concepto que no sea gasto, como «Otro egreso».`);
     }
     const escrito = exigirConcepto(c, dto.tipo, dto.detalle);
+    /* Un pago a proveedor tampoco: con el turno ya cerrado, el pago se carga en su cuenta y acá solo su egreso. */
+    if (c.aplicaProveedor && !esConceptoDeposito(c.nombre)) {
+      throw new BadRequestException(`«${c.nombre}» es un pago a un proveedor: cargá el pago en Proveedores (en su cuenta, sin caja) y asentá acá el egreso con «Otro egreso».`);
+    }
+    exigirProveedor(c, dto.aMiCuenta);
     if (escrito.length < 5) throw new BadRequestException('Escribí la descripción: qué fue y quién avisó (queda en el turno).');
     const { personalId, detalle, sueldoMes } = await empleadoDelMovimiento(this.db, c, dto.personalId, escrito, dto.sueldoMes);
     const motivo = textoConcepto(c.nombre, detalle);

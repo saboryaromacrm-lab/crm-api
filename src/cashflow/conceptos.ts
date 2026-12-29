@@ -5,8 +5,8 @@
  * Reglas puras, sin base: el Cash Flow y la caja las usan iguales.
  *   · Dónde se ofrece: `enCashflow` / `enCaja` (al menos uno).
  *   · `pideDetalle`: la descripción es obligatoria («Otro egreso»).
- *   · `aplicaProveedor` (0226): el egreso se puede pasar a la cuenta de un
- *     proveedor. Si además dice «depósito», el pago es un depósito; si no, es
+ *   · `aplicaProveedor` (0226): el egreso va a la cuenta de un proveedor, que
+ *     es obligatorio elegir (`exigirProveedor`). Si además dice «depósito», el pago es un depósito; si no, es
  *     en efectivo (el proveedor que pasa a cobrar por el local).
  *   · Se reconoce por el NOMBRE (decisión del dueño): «efectivo por
  *     transferencia» es un cambio y solo va en el Cash Flow, con quién y a qué
@@ -21,6 +21,23 @@ export const esConceptoDeposito = (nombre: unknown) => normal(nombre).includes('
 
 /** Con qué le llega al proveedor un egreso de concepto aplicado a su cuenta: depósito si lo dice el nombre, si no efectivo. */
 export const medioAlProveedor = (nombre: unknown): 'deposito' | 'efectivo' => (esConceptoDeposito(nombre) ? 'deposito' : 'efectivo');
+
+/**
+ * EL PROVEEDOR ES OBLIGATORIO (29/12/2026, caso Mauri: dos pagos salieron como
+ * movimiento suelto y la cuenta decía que se le debían $850.200). Un concepto
+ * que se aplica a un proveedor no entra más como movimiento suelto: va como
+ * pago, con su proveedor. La única salida es un DEPÓSITO a una cuenta nuestra,
+ * y hay que decirlo (`aMiCuenta`).
+ */
+export function exigirProveedor(c: { nombre: string; tipo: string; aplicaProveedor: boolean }, aMiCuenta: boolean | undefined) {
+  if (c.tipo !== 'egreso' || !c.aplicaProveedor) return;
+  if (!esConceptoDeposito(c.nombre)) {
+    throw new BadRequestException(`«${c.nombre}» es un pago a un proveedor: elegí a cuál (si no ves dónde, actualizá la pantalla).`);
+  }
+  if (aMiCuenta !== true) {
+    throw new BadRequestException(`«${c.nombre}»: decí si fue a un proveedor o a una cuenta nuestra (si no ves la pregunta, actualizá la pantalla).`);
+  }
+}
 
 /** Un concepto que es en sí un cambio (0191): «Cambio a mi cuenta (efectivo por transferencia)». */
 export const esConceptoCambio = (nombre: unknown) => normal(nombre).includes('efectivo por transferencia');

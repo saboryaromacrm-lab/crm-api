@@ -47,7 +47,7 @@ import { cerrarHastaSql } from '../caja/plazo';
 import { DescuentoFleteDto, ImputacionDto, NotaAplicadaDto, PagosModule, PagosProveedorService } from '../pagos/pagos.module';
 import { GastosModule, GastosService } from '../gastos/gastos.module';
 import type { OpcionesCashflow } from './vinculo';
-import { esConceptoAdelanto, esConceptoCambio, esConceptoDeposito, esConceptoSueldo, exigirConcepto, medioAlProveedor } from './conceptos';
+import { esConceptoAdelanto, esConceptoCambio, esConceptoDeposito, esConceptoSueldo, exigirConcepto, exigirProveedor, medioAlProveedor } from './conceptos';
 import { empleadoDelMovimiento } from '../personal/personal';
 import {
   MarcaDto, PERMISO_CASHFLOW, cambiarUmbral, cuantasPendientes, listarCajas, marcarCaja, marcarDesdePantalla, resolverCaja, umbralControlar,
@@ -250,6 +250,8 @@ class MovimientoDto {
   @IsOptional() @IsInt() personalId?: number;
   /** El mes que se paga ('AAAA-MM'), obligatorio con un concepto de pago de sueldo. */
   @IsOptional() @IsString() sueldoMes?: string;
+  /** Un depósito que fue a una cuenta nuestra y no a un proveedor (29/12/2026). */
+  @IsOptional() @IsBoolean() aMiCuenta?: boolean;
   @IsBoolean() confirmado!: boolean;
 }
 
@@ -1037,7 +1039,9 @@ export class CashflowService {
       const [c] = await tx.select().from(cashflowConceptos).where(eq(cashflowConceptos.id, dto.conceptoId)).limit(1);
       if (!c) throw new NotFoundException('Ese concepto no existe.');
       if (!c.enCashflow) throw new BadRequestException(`«${c.nombre}» es solo para la caja de los locales: elegí otro concepto.`);
-      const { personalId, detalle, sueldoMes } = await empleadoDelMovimiento(tx, c, dto.personalId, exigirConcepto(c, dto.tipo, dto.detalle), dto.sueldoMes);
+      const escrito = exigirConcepto(c, dto.tipo, dto.detalle);
+      exigirProveedor(c, dto.aMiCuenta);
+      const { personalId, detalle, sueldoMes } = await empleadoDelMovimiento(tx, c, dto.personalId, escrito, dto.sueldoMes);
       const esGasto = c.clase === 'gasto';
       /* Un depósito es el efectivo que llevás vos al banco: no es la transferencia de otro. */
       if (esCambio && esConceptoDeposito(c.nombre)) throw new BadRequestException(`«${c.nombre}» es un depósito: sale en efectivo. Para un cambio por transferencia elegí otro concepto.`);
