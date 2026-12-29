@@ -106,6 +106,8 @@ export type ResultadoEmision =
     conCae: boolean;
     cae: string;
     caeVencimiento: Date | null;
+    /** La fecha del comprobante en ARCA: la que llevan el papel y el QR. */
+    fecha?: Date | null;
     cbteNro: number | null;
     puntoVenta: string | null;
     observaciones: string[];
@@ -263,7 +265,7 @@ export class ArcaService implements OnApplicationBootstrap {
 
         try {
           const r = await solicitarCae(this.db, pedido);
-          return this.exito(r.cae, r.caeVencimiento, r.cbteNro, r.observaciones, ptoVta);
+          return this.exito(r.cae, r.caeVencimiento, r.cbteNro, r.observaciones, ptoVta, p.fecha);
         } catch (e) {
           const err = e as ErrorArca;
 
@@ -277,7 +279,7 @@ export class ArcaService implements OnApplicationBootstrap {
             numero = (await ultimoAutorizado(this.db, cbteTipo, ptoVta)) + 1;
             if (p.reservar) await p.reservar(numero, cbteTipo);
             const r = await solicitarCae(this.db, { ...pedido, cbteNro: numero });
-            return this.exito(r.cae, r.caeVencimiento, r.cbteNro, r.observaciones, ptoVta);
+            return this.exito(r.cae, r.caeVencimiento, r.cbteNro, r.observaciones, ptoVta, p.fecha);
           }
 
           /*
@@ -301,12 +303,13 @@ export class ArcaService implements OnApplicationBootstrap {
     });
   }
 
-  private exito(cae: string, vto: string, nro: number, obs: string[], ptoVta?: number): ResultadoEmision {
+  private exito(cae: string, vto: string, nro: number, obs: string[], ptoVta?: number, fecha?: Date | null): ResultadoEmision {
     return {
       ok: true,
       conCae: true,
       cae,
       caeVencimiento: parsearFechaArca(vto),
+      fecha: fecha ?? null,
       cbteNro: nro,
       puntoVenta: this.puntoVenta(ptoVta),
       observaciones: obs,
@@ -329,7 +332,7 @@ export class ArcaService implements OnApplicationBootstrap {
     const mismoImporte = Math.abs(previo.impTotal - total) <= 0.01;
     const mismoDoc = String(previo.docNro || '0') === String(docNro || '0');
     if (!mismoImporte || !mismoDoc) return null;
-    return { ...(this.exito(previo.cae, previo.caeVencimiento, previo.cbteNro, [], ptoVta) as any), adoptado: true };
+    return { ...(this.exito(previo.cae, previo.caeVencimiento, previo.cbteNro, [], ptoVta, parsearFechaArca(previo.fecha)) as any), adoptado: true };
   }
 
   /* ------------------------- Diagnóstico ------------------------- */

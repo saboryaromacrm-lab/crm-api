@@ -17,6 +17,7 @@ import {
   timestamp,
   boolean,
   jsonb,
+  uuid,
   index,
   uniqueIndex,
   date,
@@ -2499,6 +2500,15 @@ export const ventas = pgTable('ventas', {
   cambio: boolean('cambio').notNull().default(false),
   cambioEfectivo: doublePrecision('cambio_efectivo').notNull().default(0),
   cambioMedio: doublePrecision('cambio_medio').notNull().default(0),
+  /**
+   * VENDER SIN INTERNET (0273). `claveLocal`: el nombre único que le puso la PC
+   * a la venta que guardó sin conexión (subirla dos veces no la duplica).
+   * `sinInternet`: cuándo se vendió y se subió, y qué revisar; vacío = común.
+   * `facturaFecha`: con qué fecha emitió ARCA, si no es la de la venta.
+   */
+  claveLocal: uuid('clave_local'),
+  sinInternet: text('sin_internet').notNull().default(''),
+  facturaFecha: timestamp('factura_fecha', { withTimezone: true }),
 }, (t) => ({
   ixCliente: index('ix_ventas_cliente').on(t.clienteId),
   ixFecha: index('ix_ventas_fecha').on(t.fecha),
@@ -2506,6 +2516,7 @@ export const ventas = pgTable('ventas', {
   uqNumero: uniqueIndex('uq_ventas_numero')
     .on(t.tipo, t.puntoVenta, t.numero)
     .where(sql`${t.numero} is not null`),
+  uqClaveLocal: uniqueIndex('uq_ventas_clave_local').on(t.claveLocal).where(sql`${t.claveLocal} is not null`),
   ixAbiertas: index('ix_ventas_abiertas').on(t.sucursalId, t.estado),
   /* El arqueo suma las ventas del turno en cada cierre y en cada control. */
   ixCajaSesion: index('ix_ventas_caja_sesion').on(t.cajaSesionId),

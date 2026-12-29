@@ -1507,12 +1507,12 @@ export class CajaService {
    * obligatoria y no hay turno, o la caja de varios días ya venció (0212), la
    * venta se rechaza acá y no a mitad de camino.
    */
-  async exigirTurno(sucursalId: number, obligatoria: boolean) {
+  async exigirTurno(sucursalId: number, obligatoria: boolean, enPlazo = true) {
     const abierta = await this.actual(sucursalId);
     if (!abierta && obligatoria) {
       throw new BadRequestException('No hay un turno de caja abierto en esta sucursal. Abrí la caja para vender.');
     }
-    if (abierta) this.exigirEnPlazo(abierta);
+    if (abierta && enPlazo) this.exigirEnPlazo(abierta);
     return abierta;
   }
 }

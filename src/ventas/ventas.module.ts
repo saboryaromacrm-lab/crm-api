@@ -22,7 +22,7 @@ import {
 } from '@nestjs/common';
 import { Type } from 'class-transformer';
 import {
-  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString,
+  ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID,
   Matches, Max, MaxLength, Min, ValidateNested,
 } from 'class-validator';
 import { and, desc, eq, gte, ilike, inArray, isNull, lte, ne, notInArray, or, sql } from 'drizzle-orm';
@@ -68,6 +68,7 @@ import { descuentoCuponNeto } from '../cupones/reglas';
 import { faltaPorMedios, mediosDeDescuento, mediosLegibles, normalizarMedios, pagoFueraDeLista } from './medios-descuento';
 import { cargosNoPermitidos, mensajeCargoNoPermitido } from './cargo-extra';
 import { garantizaPrecio } from '../presupuestos/precio-garantizado';
+import { contadoAntesDeSubir, momentoDeVenta, PARA_REVISAR, textoSinInternet } from './sin-internet';
 
 const TIPOS = [
   'ticket', 'factura_a', 'factura_b', 'factura_c',
@@ -530,6 +531,20 @@ export interface OpcionesVenta {
   esJefe?: boolean;
   /** El cierre automático de un cobro por QR de Mercado Pago (0126): el único que pasa el candado del cobro vivo. */
   desdeMercadoPago?: boolean;
+  /** Una venta que se hizo sin internet y se está subiendo (0273, ver `registrarSinInternet`). */
+  sinInternet?: SubidaSinInternet;
+}
+
+interface SubidaSinInternet {
+  claveLocal: string;
+  /** Cuándo se vendió: las fechas de ofertas y descuentos se miran a esa hora, y la venta se fecha así. */
+  momento: Date;
+  /**
+   * La venta se registra COMO SE COBRÓ aunque hoy no se pueda armar igual (cambió
+   * un precio, se apagó una oferta): la mercadería y la plata ya se movieron. Se
+   * prueba primero sin esto; si hizo falta, el motivo queda escrito en la venta.
+   */
+  comoSeCobro: boolean;
 }
 
 class VentaItemDto {
@@ -697,6 +712,24 @@ class ConfirmarVentaDto {
   @IsOptional() @IsIn(COMO_DEVOLVER as unknown as string[]) sobranteCambio?: ComoDevolver;
 }
 
+/** UNA VENTA HECHA SIN INTERNET, tal como la guardó la PC de la caja (0273). */
+class VentaSinInternetDto {
+  /** El nombre propio de la venta en esa PC: subirla dos veces devuelve la misma. */
+  @IsUUID() clave!: string;
+  /** El ticket del servidor donde se armó, si se abrió antes del corte. */
+  @IsOptional() @IsInt() ventaId?: number;
+  @IsInt() sucursalId!: number;
+  /** Quién vendió: puede no ser quien la sube. `usuarioId` lo pisa el servidor con el de la sesión. */
+  @IsInt() vendedorId!: number;
+  @IsNumber() haceSegundos!: number;
+  /** El cliente se llevó el papel con código (se cobró sin conexión): se marca OFFLINE. */
+  @IsOptional() @IsBoolean() offline?: boolean;
+  /** Lo cobrado, recargo incluido: para reconocer si el ticket de `ventaId` ya se cobró por este mismo importe. */
+  @IsNumber() @Min(0) total!: number;
+  @ValidateNested() @Type(() => CreateVentaDto) ticket!: CreateVentaDto;
+  @ValidateNested() @Type(() => ConfirmarVentaDto) cobro!: ConfirmarVentaDto;
+}
+
 /*
  * DELEGAR ES EL CASO EN QUE EL id NO ES EL PROPIO: se le pasa el borrador a
  * otro vendedor. Por eso el campo se llama `paraUsuarioId` y no `usuarioId` —
@@ -764,6 +797,8 @@ type ListadoVentasQ = {
   sucursalId?: number; usuarioId?: number; clienteId?: number; cajaSesionId?: number;
   estado?: string; medioPago?: string; origen?: string;
   conOferta?: boolean; sinFacturar?: boolean; q?: string;
+  /** Las hechas sin internet (0273): todas, o las que dicen algo para revisar. */
+  offline?: string;
   offset?: number; limit?: number;
   /** Quien puede ver costos recibe la rentabilidad del filtro (1/10/2026). */
   verRentabilidad?: boolean;
@@ -935,6 +970,7 @@ export class VentasService {
       conds.push(eq(ventas.facturarPendiente, true));
       conds.push(ne(ventas.estado, 'anulada'));
     }
+    if (q.offline) conds.push(q.offline === 'revisar' ? ilike(ventas.sinInternet, `%${PARA_REVISAR}%`) : ne(ventas.sinInternet, ''));
     if (q.q) {
       // Un número de ticket o un pedazo del nombre del cliente: lo que uno
       // tiene a mano cuando alguien vuelve con una bolsa y un papel.
@@ -942,6 +978,8 @@ export class VentasService {
       const digitos = t.replace(/\D/g, '');
       const ors: any[] = [ilike(clientes.nombre, `%${t}%`)];
       if (digitos) ors.push(eq(ventas.numero, Number(digitos)));
+      /* El código que lleva el papel de una venta hecha sin internet (0273). */
+      if (/^[0-9a-f]{6}$/i.test(t)) ors.push(sql`${ventas.claveLocal}::text like ${`${t.toLowerCase()}%`}`);
       conds.push(or(...ors));
     }
     return conds;
@@ -1477,7 +1515,7 @@ export class VentasService {
        * CAE todavía). */
       qrArca: urlQrFiscal({
         tipo: v.tipo, puntoVenta: v.puntoVenta, numero: v.numero,
-        fecha: v.fecha, total: v.total, cae: v.cae,
+        fecha: v.facturaFecha ?? v.fecha, total: v.total, cae: v.cae,
         receptor: comprador ? { tipoDoc: comprador.tipoDoc, numeroDoc: comprador.numeroDoc } : null,
       }),
       codigoComprobante: codigoComprobante(v.tipo),
@@ -2320,30 +2358,19 @@ export class VentasService {
      * descuento y se lo rebota su propio permiso.
      */
     yaAplicados: Set<number> = new Set(),
+    sinInternet?: SubidaSinInternet,
   ): Promise<Map<number, DescuentoResuelto>> {
     const porLista = new Map<number, DescuentoResuelto>();
     const unicos = [...new Set((ids ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
     if (!unicos.length) return porLista;
 
     const filas = await this.db.select().from(descuentos).where(inArray(descuentos.id, unicos));
-    const ahora = new Date();
+    const ahora = sinInternet?.momento ?? new Date();
 
     for (const id of unicos) {
       const d = filas.find((f) => f.id === id);
       if (!d) throw new BadRequestException('Uno de los descuentos aplicados ya no existe. Quitalo y volvé a intentar.');
-      if (!d.activo) throw new BadRequestException(`El descuento "${d.nombre}" está desactivado.`);
-      if (d.vence && d.vence.getTime() < ahora.getTime()) {
-        throw new BadRequestException(`El descuento "${d.nombre}" venció.`);
-      }
-      if (!valeElDia(d.dias, ahora)) {
-        throw new BadRequestException(`El descuento "${d.nombre}" hoy no vale: es solo para ${textoDias(d.dias)}.`);
-      }
-      if (d.sucursalId != null && d.sucursalId !== sucursalId) {
-        throw new BadRequestException(`El descuento "${d.nombre}" no es de esta sucursal.`);
-      }
-      if (d.requiereAdmin && !puedeAdmin && !yaAplicados.has(d.id)) {
-        throw new BadRequestException(`El descuento "${d.nombre}" lo tiene que aplicar un administrador.`);
-      }
+      if (!sinInternet?.comoSeCobro) this.exigirDescuentoAplicable(d, sucursalId, ahora, puedeAdmin || yaAplicados.has(d.id));
       const ya = porLista.get(d.listaId);
       if (ya) {
         throw new BadRequestException(
@@ -2356,6 +2383,23 @@ export class VentasService {
       });
     }
     return porLista;
+  }
+
+  /** Los candados 1 a 4 de `resolverDescuentos`. */
+  private exigirDescuentoAplicable(d: typeof descuentos.$inferSelect, sucursalId: number | null, ahora: Date, autorizado: boolean) {
+    if (!d.activo) throw new BadRequestException(`El descuento "${d.nombre}" está desactivado.`);
+    if (d.vence && d.vence.getTime() < ahora.getTime()) {
+      throw new BadRequestException(`El descuento "${d.nombre}" venció.`);
+    }
+    if (!valeElDia(d.dias, ahora)) {
+      throw new BadRequestException(`El descuento "${d.nombre}" hoy no vale: es solo para ${textoDias(d.dias)}.`);
+    }
+    if (d.sucursalId != null && d.sucursalId !== sucursalId) {
+      throw new BadRequestException(`El descuento "${d.nombre}" no es de esta sucursal.`);
+    }
+    if (d.requiereAdmin && !autorizado) {
+      throw new BadRequestException(`El descuento "${d.nombre}" lo tiene que aplicar un administrador.`);
+    }
   }
 
   /**
@@ -2382,8 +2426,10 @@ export class VentasService {
      * trabajando sobre el ticket no lo vuelve a pedir). Sin pasarlo, 0.
      */
     descuentoManual: { tope: number; yaAutorizados?: Map<string, number> } = { tope: 0 },
+    sinInternet?: SubidaSinInternet,
   ): Promise<RenglonResuelto[]> {
-    const ahora = new Date();
+    const ahora = sinInternet?.momento ?? new Date();
+    const comoSeCobro = !!sinInternet?.comoSeCobro;
     const items = itemsDto ?? [];
     if (!items.length) return [];
 
@@ -2584,7 +2630,7 @@ export class VentasService {
        */
       const piso = suyas.find((s) => s.lista.id === baseId) ?? suyas[suyas.length - 1];
 
-      const elegida = it.listaId ? suyas.find((s) => s.fila.listaId === it.listaId) : piso;
+      const elegida = (it.listaId ? suyas.find((s) => s.fila.listaId === it.listaId) : piso) ?? (comoSeCobro ? piso : undefined);
       if (!elegida) {
         throw new BadRequestException(
           `${etiqueta} no se vende con esa lista de precios. Elegí una de las que tiene cargadas.`,
@@ -2645,7 +2691,7 @@ export class VentasService {
       /* SUCURSAL SIN MAYORISTA (0150): ninguna puerta ni el permiso de pisar
        * precios la abre — ahí todo va a precio minorista. La lista base nunca
        * se rechaza (es el piso del local). */
-      if (sinMayorista && !esPiso && elegida.lista.modalidadId === config.modalidadMontoId) {
+      if (sinMayorista && !comoSeCobro && !esPiso && elegida.lista.modalidadId === config.modalidadMontoId) {
         throw new BadRequestException(
           `${etiqueta}: ${sinMayorista} no vende mayorista, así que va a precio minorista (la lista ${elegida.lista.nombre} es mayorista).`,
         );
@@ -2763,7 +2809,7 @@ export class VentasService {
        */
       let ofertaDesc = Math.max(0, Number(it.ofertaDescuento) || 0);
       let ofertaId = it.ofertaId ?? null;
-      if (ofertaDesc > 0) {
+      if (ofertaDesc > 0 && !comoSeCobro) {
         const of = ofertaId ? ofertasActivas.get(ofertaId) : null;
         if (!of) {
           throw new BadRequestException(`${etiqueta}: la oferta que descuenta ese importe no está activa.`);
@@ -2824,7 +2870,7 @@ export class VentasService {
             `${etiqueta}: la oferta "${of.nombre}" descuenta hasta $${techo.toFixed(2)} y se está aplicando $${ofertaDesc.toFixed(2)}.`,
           );
         }
-      } else {
+      } else if (!(ofertaDesc > 0)) {
         // Sin importe no hay promo: se limpia la etiqueta para que el ticket no
         // diga "3×2" en un renglón que se cobró entero.
         ofertaId = null;
@@ -2934,6 +2980,7 @@ export class VentasService {
      * Va acá y no antes porque recién ahora se sabe con qué lista quedó cada
      * renglón.
      */
+    if (comoSeCobro) return resueltos;
     for (const d of descuentosPorLista.values()) {
       if (!resueltos.some((r) => r.listaId === d.listaId)) {
         throw new BadRequestException(
@@ -3391,7 +3438,7 @@ export class VentasService {
   ) {
     const vacio = {
       tipo: null as string | null,
-      cae: '', caeVencimiento: null as Date | null,
+      cae: '', caeVencimiento: null as Date | null, fecha: null as Date | null,
       cbteNro: null as number | null, puntoVenta: null as string | null,
       facturarPendiente: false, facturarMotivo: '',
       /* Por qué quedó pendiente (0109): 'caido' = ARCA no respondió, se
@@ -3482,6 +3529,7 @@ export class VentasService {
         tipo: letra,
         cae: r.cae,
         caeVencimiento: r.caeVencimiento,
+        fecha: r.fecha ?? null,
         cbteNro: r.cbteNro,
         puntoVenta: r.puntoVenta,
       };
@@ -3829,11 +3877,10 @@ export class VentasService {
    * ese descuento ya figura vencido, así que quitarlo es un clic y el
    * autoguardado devuelve los renglones a su precio.
    */
-  private async validarDescuentosAlCobrar(items: any[], condicionPago: string, pagos: VentaPagoDto[]) {
+  private async validarDescuentosAlCobrar(items: any[], condicionPago: string, pagos: VentaPagoDto[], ahora = new Date()) {
     const ids = [...new Set(items.map((it: any) => it.descuentoId).filter(Boolean) as number[])];
     if (!ids.length) return;
     const filas = await this.db.select().from(descuentos).where(inArray(descuentos.id, ids));
-    const ahora = new Date();
     for (const d of filas) {
       if (d.vence && d.vence.getTime() < ahora.getTime()) {
         throw new BadRequestException(
@@ -3894,11 +3941,10 @@ export class VentasService {
    * borrarse. Lo que vale es lo de AHORA; la caja recalcula sola al tocar el
    * ticket, así que el mensaje dice exactamente eso.
    */
-  private async validarOfertasAlCobrar(items: any[], sucursalId: number | null) {
+  private async validarOfertasAlCobrar(items: any[], sucursalId: number | null, ahora = new Date()) {
     const usadas = items.filter((it: any) => it.ofertaId && (Number(it.ofertaDescuento) || 0) > 0);
     if (!usadas.length) return;
     const vivas = new Map<number, any>(((await this.ofertas.activas()) as any[]).map((o) => [o.id, o]));
-    const ahora = new Date();
     for (const it of usadas) {
       const o = vivas.get(it.ofertaId);
       if (!o || !ofertaVigenteAhora(o, ahora, sucursalId)) {
@@ -3931,7 +3977,9 @@ export class VentasService {
    * debería frenarse por no haber abierto caja — igual se cuelga del turno
    * abierto si lo hay, para que aparezca en el arqueo.
    */
-  private async resolverTurno(cajaSesionId: number | undefined, sucursalId: number, condicionPago: string, config: any) {
+  private async resolverTurno(cajaSesionId: number | undefined, sucursalId: number, condicionPago: string, config: any, sinInternet = false) {
+    /* Lo vendido sin internet entra aunque la caja ya esté pasada de su día de cierre: no se
+     * podría cerrar bien sin esa plata, y sin cerrarla no se podría subir. */
     // El id que manda el punto de venta es solo una PISTA: pudo quedar viejo
     // (se cerró la caja en otra pantalla, se resembró la base). Si no sirve, se
     // resuelve por sucursal en vez de hacer fracasar el cobro con un
@@ -3939,11 +3987,11 @@ export class VentasService {
     if (cajaSesionId) {
       const sugerido = await this.caja.getOpcional(cajaSesionId);
       if (sugerido && sugerido.estado === 'abierta' && sugerido.sucursalId === sucursalId) {
-        this.caja.exigirEnPlazo(sugerido);
+        if (!sinInternet) this.caja.exigirEnPlazo(sugerido);
         return sugerido;
       }
     }
-    return this.caja.exigirTurno(sucursalId, condicionPago === 'contado' && !!config.cajaObligatoria);
+    return this.caja.exigirTurno(sucursalId, condicionPago === 'contado' && !!config.cajaObligatoria, !sinInternet);
   }
 
   /**
@@ -4133,6 +4181,7 @@ export class VentasService {
     /* -- Borrador: queda abierto, sin número, sin stock, sin caja -- */
     if (esBorrador) {
       const [v] = await this.db.insert(ventas).values({
+        claveLocal: opciones.sinInternet?.claveLocal ?? null,
         tipo, puntoVenta, numero: null, fecha, clienteId: cliente.id, sucursalId,
         usuarioId: autor, cajaSesionId: null,
         estado: 'borrador', condicionPago, vencimientoPago: null,
@@ -4391,6 +4440,7 @@ export class VentasService {
       /* Los que el ticket YA traía: el permiso se pide para aplicar, no para
        * seguir trabajando sobre un ticket que un admin autorizó recién. */
       new Set((actual.items ?? []).map((it: any) => it.descuentoId).filter(Boolean) as number[]),
+      opciones.sinInternet,
     );
     const items = await this.resolverRenglones(
       dto.items ?? [], cliente, config, !!opciones.puedePisarPrecio, congelados, descuentosPorLista, actual.sucursalId,
@@ -4398,6 +4448,7 @@ export class VentasService {
         tope: await this.topeDescuentoManual(autor),
         yaAutorizados: new Map((actual.items ?? []).map((it: any) => [`${it.productoId}|${it.presentacionId ?? ''}`, Number(it.descuentoBase ?? it.descuento) || 0])),
       },
+      opciones.sinInternet,
     );
     /* El permiso es para AGREGAR un cargo libre: los que el ticket ya tenía guardados siguen. */
     const malos = cargosNoPermitidos(dto.extras ?? [], !!opciones.puedeCargoExtra, actual.extras ?? []);
@@ -4448,8 +4499,8 @@ export class VentasService {
    * ARCA. Vive en memoria porque la API corre en un solo proceso; el candado
    * de la base sigue abajo para todo lo demás.
    */
-  private emisiones = new Map<number, Promise<unknown>>();
-  private async unaEmisionPorVenta<T>(id: number, fn: () => Promise<T>): Promise<T> {
+  private emisiones = new Map<number | string, Promise<unknown>>();
+  private async unaEmisionPorVenta<T>(id: number | string, fn: () => Promise<T>): Promise<T> {
     while (this.emisiones.has(id)) {
       try { await this.emisiones.get(id); } catch { /* el error es del otro pedido */ }
     }
@@ -4485,7 +4536,8 @@ export class VentasService {
     if (!borrador.items.length) throw new BadRequestException('El ticket está vacío.');
     // El borrador pudo nacer antes de que el producto se marcara "solo para
     // fraccionar" o se archivara: se re-valida acá, que es donde el stock sale.
-    await this.validarRenglonesMostrador(borrador.items);
+    const subida = opciones.sinInternet;
+    if (!subida?.comoSeCobro) await this.validarRenglonesMostrador(borrador.items);
 
     const config = await this.cfg.get('ventas');
     let cliente: any = await this.cli.get(borrador.clienteId);
@@ -4630,7 +4682,7 @@ export class VentasService {
     /* El interruptor (0150) pudo apagarse con el ticket abierto: confirmar no
      * vuelve a resolver los renglones, así que se mira acá. */
     const sinMayorista = await this.sinMayoristaEn(borrador.sucursalId, config);
-    if (sinMayorista) {
+    if (sinMayorista && !subida?.comoSeCobro) {
       const mayoristas = new Set((await this.db.select({ id: listasVenta.id }).from(listasVenta)
         .where(eq(listasVenta.modalidadId, config.modalidadMontoId))).map((l) => l.id));
       if ((borrador.items as any[]).some((it) => it.listaId != null && it.listaId !== config.listaBaseId && mayoristas.has(it.listaId))) {
@@ -4655,12 +4707,14 @@ export class VentasService {
      * autoguardado y el cobro pueden pasar horas: el descuento pudo vencer, o el
      * dueño pudo agregarle una forma de pago. Lo que vale es lo de ahora.
      */
-    await this.validarDescuentosAlCobrar(borrador.items, condicionPago, pagos);
-    await this.validarOfertasAlCobrar(borrador.items, sucursalId);
+    if (!subida?.comoSeCobro) {
+      await this.validarDescuentosAlCobrar(borrador.items, condicionPago, pagos, subida?.momento);
+      await this.validarOfertasAlCobrar(borrador.items, sucursalId, subida?.momento);
+    }
     await this.validarCredito(cliente, config, condicionPago, borrador.total);
-    const turno = await this.resolverTurno(dto.cajaSesionId, sucursalId, condicionPago, config);
+    const turno = await this.resolverTurno(dto.cajaSesionId, sucursalId, condicionPago, config, !!subida);
 
-    const fecha = new Date();
+    const fecha = subida?.momento ?? new Date();
     const vencimientoPago = condicionPago === 'cuenta_corriente' && cliente.diasPlazo > 0
       ? new Date(fecha.getTime() + cliente.diasPlazo * 86400000)
       : null;
@@ -4699,7 +4753,8 @@ export class VentasService {
     }
     const fiscal = await this.resolverFiscal(String(pedido).startsWith('factura'), cliente, this.configFiscal(config, suc), {
       total: borrador.total, neto: borrador.subtotalNeto, iva: borrador.ivaTotal,
-      items: borrador.items, extras: borrador.extras, fecha,
+      /* El comprobante fiscal lleva la fecha en que se emite (ARCA no acepta una anterior a la última). */
+      items: borrador.items, extras: borrador.extras, fecha: new Date(),
     }, {
       ptoVta: suc.ptoVta,
       reservado: reserva?.nro && reserva?.tipo ? { cbteNro: reserva.nro, cbteTipo: reserva.tipo } : null,
@@ -4788,7 +4843,7 @@ export class VentasService {
         ivaTotal: borrador.ivaTotal,
         total: borrador.total,
         puntoVenta: puntoVentaFinal,
-        cae: fiscal.cae, caeVencimiento: fiscal.caeVencimiento,
+        cae: fiscal.cae, caeVencimiento: fiscal.caeVencimiento, facturaFecha: fiscal.fecha,
         facturarPendiente: fiscal.facturarPendiente, facturarMotivo: fiscal.facturarMotivo,
         facturarPorCaida: fiscal.facturarCausa !== 'rechazo' && fiscal.facturarCausa !== 'config',
         /* La reserva se limpia al cerrar bien: si quedó pendiente, el número
@@ -4836,7 +4891,8 @@ export class VentasService {
         sucursalId,
         // Acá sí va QUIEN COBRÓ: es el que ejecutó el movimiento de stock.
         usuarioId: cobrador ?? borrador.usuarioId,
-        permitirNegativo: !!config.permitirStockNegativo,
+        // Lo vendido sin internet ya salió por la puerta: si no alcanza, queda la incidencia.
+        permitirNegativo: !!config.permitirStockNegativo || !!subida,
         ventaId: id,
         descripcion: `Venta ${borrador.puntoVenta}-${String(numero).padStart(8, '0')} · ${cliente.nombre}`,
         items: borrador.items,
@@ -4844,6 +4900,89 @@ export class VentasService {
     });
 
     return this.get(id);
+  }
+
+  /**
+   * SUBIR UNA VENTA HECHA SIN INTERNET (0273).
+   *
+   * La caja la guardó en la PC con una `clave` propia y la manda cuando vuelve la
+   * conexión. También entra por acá la venta cuya respuesta se perdió (se mandó a
+   * cobrar y se cortó): la caja no sabe si salió, y no hace falta que lo sepa.
+   *
+   * NUNCA SE DUPLICA. Se busca primero por la clave y después por el ticket donde se
+   * armó: si ya está cobrada, se devuelve esa. El armado y el cobro son los de
+   * siempre (`actualizar` + confirmar), con el candado de emisión tomado, así un
+   * cobro que todavía estuviera en curso termina antes de mirar.
+   *
+   * NO SE PIERDE POR UN PRECIO. Se registra con las reglas normales a la hora en que
+   * se vendió; si hoy ya no dan, se registra como se cobró y el motivo queda en
+   * `sinInternet` para que administración lo revise.
+   */
+  async registrarSinInternet(dto: VentaSinInternetDto, sesion: Sesion, opciones: OpcionesVenta) {
+    if (opciones.sucursalSesion !== dto.sucursalId) {
+      throw new ForbiddenException('Esta venta se hizo en otra sucursal: entrá con un usuario de esa sucursal para subirla.');
+    }
+    const vendida = momentoDeVenta(dto.haceSegundos);
+    const momento = vendida ?? new Date();
+    const base: OpcionesVenta = { ...opciones, sinInternet: { claveLocal: dto.clave, momento, comoSeCobro: false } };
+    const ticket = { ...dto.ticket, usuarioId: dto.vendedorId, sucursalId: dto.sucursalId };
+    const cobro = { ...dto.cobro, usuarioId: dto.vendedorId };
+    return this.unaEmisionPorVenta(`clave:${dto.clave}`, async () => {
+      const id = await this.ticketDeLaVentaSinInternet(dto, ticket, base);
+      return this.unaEmisionPorVenta(id, async () => {
+        const marcar = async (venta: Awaited<ReturnType<typeof this.get>>, revisar: string[]) => {
+          const sinInternet = textoSinInternet({ momento, subida: new Date(), offline: !!dto.offline, revisar });
+          if (!sinInternet) return venta;
+          await this.db.update(ventas).set({ sinInternet }).where(eq(ventas.id, id));
+          return { ...venta, sinInternet };
+        };
+        const antes = await this.get(id);
+        if (antes.estado !== 'borrador') return antes.sinInternet ? antes : marcar(antes, []);
+
+        const revisar: string[] = vendida ? [] : ['la PC tenía mal la fecha: quedó con la hora en que se subió.'];
+        const registrar = async (o: OpcionesVenta) => {
+          await this.actualizar(id, ticket, o);
+          return this.confirmarSinCandado(id, cobro, o);
+        };
+        let venta: Awaited<ReturnType<typeof registrar>>;
+        try {
+          venta = await registrar(base);
+        } catch (e) {
+          if (!(e instanceof BadRequestException)) throw e;
+          venta = await registrar({
+            ...base, puedePisarPrecio: true, puedeCargoExtra: true, sinInternet: { ...base.sinInternet!, comoSeCobro: true },
+          });
+          /* Solo la causa: el resto del mensaje le dice al cajero cómo corregir el ticket, y ya está cobrado. */
+          revisar.push(`se registró como se cobró (${e.message.split(/ — |\. /)[0]}).`);
+        }
+        if (cobro.cajaSesionId && venta.cajaSesionId && venta.cajaSesionId !== cobro.cajaSesionId) {
+          revisar.push(`se vendió en la caja #${cobro.cajaSesionId}, que ya estaba cerrada: su plata entró en la #${venta.cajaSesionId}.`);
+        }
+        if (dto.vendedorId !== sesion.usuarioId) revisar.push(`la subió ${sesion.nombre}.`);
+        const efectivo = money(venta.pagos.filter((p) => p.medio === 'efectivo').reduce((a, p) => a + p.importe, 0));
+        revisar.push(...await contadoAntesDeSubir(this.db, { id, momento, sucursalId: dto.sucursalId, cajaSesionId: venta.cajaSesionId, efectivo }));
+        return marcar(venta, revisar);
+      });
+    });
+  }
+
+  /** El ticket del servidor que le toca a una venta sin internet: el de su clave, el que tenía abierto, o uno nuevo. */
+  private async ticketDeLaVentaSinInternet(dto: VentaSinInternetDto, ticket: CreateVentaDto, opciones: OpcionesVenta): Promise<number> {
+    const [suya] = await this.db.select({ id: ventas.id }).from(ventas).where(eq(ventas.claveLocal, dto.clave)).limit(1);
+    if (suya) return suya.id;
+    if (dto.ventaId) {
+      const [v] = await this.db.select({ id: ventas.id, estado: ventas.estado, total: ventas.total, claveLocal: ventas.claveLocal })
+        .from(ventas).where(and(eq(ventas.id, dto.ventaId), eq(ventas.sucursalId, dto.sucursalId))).limit(1);
+      /* Ya cobrado por el mismo importe: es esta venta, y la respuesta se había perdido. Por otro importe
+       * es otra (dos PC con el mismo ticket abierto): se registra aparte antes que perderla. */
+      const esLaMisma = !!v && (v.estado === 'borrador' || Math.abs(Number(v.total) - dto.total) <= 0.01);
+      if (esLaMisma && !v.claveLocal) {
+        await this.db.update(ventas).set({ claveLocal: dto.clave }).where(eq(ventas.id, v.id));
+        return v.id;
+      }
+    }
+    const nuevo = await this.create({ ...ticket, items: [], extras: [], descuentos: [], estado: 'borrador' }, opciones);
+    return nuevo.id;
   }
 
   /**
@@ -5037,7 +5176,7 @@ export class VentasService {
       const numero = fiscal.cbteNro ?? await this.siguienteNumero(tx, fiscal.tipo!, puntoVentaFinal);
       await tx.update(ventas).set({
         tipo: fiscal.tipo as any, numero, puntoVenta: puntoVentaFinal,
-        cae: fiscal.cae, caeVencimiento: fiscal.caeVencimiento,
+        cae: fiscal.cae, caeVencimiento: fiscal.caeVencimiento, facturaFecha: fiscal.fecha,
         facturarPendiente: false, facturarMotivo: '', facturarPorCaida: true,
         facturarCbteNro: null, facturarCbteTipo: null,
         /* El rastro del provisorio: sin esto, el ticket de papel que se llevó
@@ -6043,6 +6182,7 @@ export class VentasController {
     @Query('origen') origen?: string,
     @Query('conOferta') conOferta?: string,
     @Query('sinFacturar') sinFacturar?: string,
+    @Query('offline') offline?: string,
     @Query('q') q?: string,
     @Query('offset') offset?: string,
     @Query('limit') limit?: string,
@@ -6069,6 +6209,7 @@ export class VentasController {
       clienteId: num(clienteId), cajaSesionId: num(cajaSesionId),
       conOferta: conOferta === 'true',
       sinFacturar: sinFacturar === 'true',
+      offline: uno(offline, ['todas', 'revisar'], 'Filtro offline'),
       offset: num(offset), limit: num(limit),
       verRentabilidad: tienePermiso(sesion.permisos, ['precios', 'compras.productos']),
     });
@@ -6133,6 +6274,13 @@ export class VentasController {
   @Permiso('ventas')
   create(@Body() dto: CreateVentaDto, @Auth() sesion: Sesion) {
     return this.svc.create(dto, this.opciones(sesion, dto.sucursalId));
+  }
+
+  /** Subir una venta hecha sin internet (0273). Repetirlo devuelve la misma venta. */
+  @Post('sin-internet')
+  @Permiso('ventas')
+  sinInternet(@Body() dto: VentaSinInternetDto, @Auth() sesion: Sesion) {
+    return this.svc.registrarSinInternet(dto, sesion, this.opciones(sesion, dto.sucursalId));
   }
 
   @Put(':id')

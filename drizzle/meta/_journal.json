@@ -1912,6 +1912,13 @@
       "when": 1799193600000,
       "tag": "0272_envio_sin_pedido",
       "breakpoints": true
+    },
+    {
+      "idx": 273,
+      "version": "7",
+      "when": 1799280000000,
+      "tag": "0273_ventas_sin_internet",
+      "breakpoints": true
     }
   ]
 }
